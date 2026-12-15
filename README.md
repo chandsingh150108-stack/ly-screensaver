@@ -1,7 +1,8 @@
 # ly-screensaver
 
-A very small TUI screen locker/saver that looks like the
-[ly](https://github.com/fairyglade/ly) greeter.
+A standalone TUI screen locker that looks exactly like the
+[ly](https://github.com/fairyglade/ly) greeter. No desktop environment
+or screensaver daemon required: just X11, PAM and a console font.
 
 > Inspired by ly, the TUI display manager by fairyglade and contributors.
 > This project is not affiliated with or endorsed by ly; it only borrows
@@ -20,7 +21,7 @@ F1 shutdown F2 reboot F6 increase brightness F5 decrease brightness F7 toggle pa
                 │                                               │
                 │                                               │
                 └───────────────────────────────────────────────┘
-ly-screensaver 0.3.0
+ly-screensaver 0.4.0
 ```
 
 Close-up (2x) of the box, blitted from `default8x16`:
@@ -43,11 +44,11 @@ file: bit-identical.
   `asterisk=*`, `animation=none`, no clock).
 - Two backends sharing one layout:
   - `--tty`: termbox2 fullscreen for TTY development.
-  - `-root` / `-window-id`: minimal X11 for `xfce4-screensaver`
-    (xscreensaver-compatible flags, real console-font blits,
-    no GTK/Xft dependency).
-- Real locking via PAM (`xfce4-screensaver`, fallback `login`).
-  Success exits 0; nothing else dismisses the locker.
+  - `-root` / `-window-id`: minimal X11 fullscreen lock
+    (no GTK/Xft/screensaver-daemon dependency).
+- Real locking via PAM (own `ly-screensaver` service, installed to
+  `/etc/pam.d/`, fallback `login`). Success exits 0; nothing else
+  dismisses the locker.
 - Safe defaults: `F1`/`F2`/`F5`/`F6` report `disabled in saver`,
   `F7` toggles password visibility, `Esc` clears the message,
   passwords are `mlock()`ed and wiped, `SIGTERM`/`SIGINT` handled.
@@ -84,52 +85,50 @@ Use a different console font (default follows `/etc/vconsole.conf`):
 ly-screensaver -root --consolefont /usr/share/kbd/consolefonts/latarcyrheb-sun16.psfu.gz
 ```
 
-## Use standalone (no xfce4-screensaver)
+## Use standalone
 
 ```sh
-cp ly-screensaver ~/.local/bin/
-timeout 10 ~/.local/bin/ly-screensaver -root  # safe test, auto-exits
+sudo make install   # binary to /usr/local/bin, PAM to /etc/pam.d/
+```
 
-# route XFCE locking to it
+or user-local (PAM falls back to the `login` service, no root needed):
+
+```sh
+mkdir -p ~/.local/bin && cp ly-screensaver ~/.local/bin/
+```
+
+Safe test (auto-exits after 10s even if you do nothing):
+
+```sh
+timeout 10 ly-screensaver -root
+```
+
+Lock for real:
+
+```sh
+ly-screensaver -root   # fullscreen; unlock with password + Enter
+```
+
+On XFCE, route the lock key to it (example):
+
+```sh
 xfconf-query -c xfce4-session -p /general/LockCommand \
   -s "$HOME/.local/bin/ly-screensaver -root" --create -t string
-
-# stop + disable the old daemon
+# then disable the old daemon:
 xfce4-screensaver-command --exit
 mkdir -p ~/.config/autostart
 cp /etc/xdg/autostart/xfce4-screensaver.desktop ~/.config/autostart/
 echo "Hidden=true" >> ~/.config/autostart/xfce4-screensaver.desktop
 ```
 
-`xflock4` (`Ctrl+Alt+L`) now locks with the ly box. Unlock with your
+`xflock4` (`Ctrl+Alt+L`) then locks with the ly box. Unlock with your
 login password + `Enter`. (`F1`/`F2`/`F5`/`F6` report `disabled in
 saver` by design; `F7` reveals the password.)
 
-## Use as an xfce4-screensaver theme
-
-System-wide (saver + `PATH` + desktop entry):
-
-```sh
-sudo make install
-```
-
-User-local (no root; point `Exec` at your copy):
-
-```sh
-mkdir -p ~/.local/bin ~/.local/share/applications/screensavers
-cp ly-screensaver ~/.local/bin/
-sed 's|^Exec=.*|Exec=$HOME/.local/bin/ly-screensaver -root|' \
-  data/xfce-ly-screensaver.desktop \
-  > ~/.local/share/applications/screensavers/xfce-ly-screensaver.desktop
-```
-
-Then select **Ly Screensaver** in `xfce4-screensaver-preferences`
-and test with:
-
-```sh
-xfce4-screensaver-command -a   # activate
-xfce4-screensaver-command -q   # query state
-```
+Options: `--session NAME` changes the session label (default `xfce`),
+`--consolefont PATH` overrides the console-font lookup, which covers
+`/usr/share/kbd/consolefonts` (Arch/Fedora/Gentoo) and
+`/usr/share/consolefonts` (Debian/Ubuntu).
 
 ## Configuration mapping
 
@@ -149,13 +148,12 @@ xfce4-screensaver-command -q   # query state
 
 ## Security notes
 
-- `xfce4-screensaver` already locks when `lock-enabled=true`. Keeping it
-  on means two prompts (this saver, then the built-in unlock). Either keep
-  both (defense in depth) or set `lock-enabled=false` and trust this PAM
-  path only.
-- Never run the X11 saver as root; it grabs keyboard/pointer fullscreen.
+- Never run the X11 locker as root; it grabs keyboard/pointer fullscreen.
 - Passwords live only in RAM, are `mlock()`ed best-effort, and are wiped
   on auth, exit, and signal.
+- `sudo make install` drops in `/etc/pam.d/ly-screensaver` (auth +
+  account against the `login` stack). Without it, the `login` service
+  is used directly.
 
 ## License
 

@@ -5,8 +5,7 @@ LDLIBS = -lX11 -lpam -lz
 
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
-SAVERDIR = /usr/lib/xfce4-screensaver
-DESKTOPDIR = /usr/share/applications/screensavers
+PAMDIR = /etc/pam.d
 
 TARGET = ly-screensaver
 SRC = src/main.c
@@ -20,13 +19,11 @@ clean:
 	rm -f $(TARGET)
 
 install: $(TARGET)
-	install -Dm755 $(TARGET) $(DESTDIR)$(SAVERDIR)/$(TARGET)
 	install -Dm755 $(TARGET) $(DESTDIR)$(BINDIR)/$(TARGET)
-	install -Dm644 data/xfce-ly-screensaver.desktop $(DESTDIR)$(DESKTOPDIR)/xfce-ly-screensaver.desktop
+	install -Dm644 data/ly-screensaver.pam $(DESTDIR)$(PAMDIR)/ly-screensaver
 
 uninstall:
-	rm -f $(DESTDIR)$(SAVERDIR)/$(TARGET)
 	rm -f $(DESTDIR)$(BINDIR)/$(TARGET)
-	rm -f $(DESTDIR)$(DESKTOPDIR)/xfce-ly-screensaver.desktop
+	rm -f $(DESTDIR)$(PAMDIR)/ly-screensaver
 
 .PHONY: all clean install uninstall

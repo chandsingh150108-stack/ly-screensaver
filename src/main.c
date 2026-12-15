@@ -24,13 +24,12 @@
  *
  * Backend notes:
  *   --tty         termbox2 fullscreen window (development / TTY testing)
- *   -root         X11 fullscreen override-redirect window
- *                 (xfce4-screensaver / xscreensaver compatible)
- *   -window-id W  draw into an existing X window W (preferences preview)
+ *   -root         X11 fullscreen override-redirect window (standalone lock)
+ *   -window-id W  draw into an existing X window W (preview / testing)
  *
- * Authentication is done via PAM (service "xfce4-screensaver",
- * falling back to "login"). On success the program exits 0 so the
- * screensaver daemon deactivates. No other key exits the locker;
+ * Authentication is done via PAM (service "ly-screensaver", installed
+ * as /etc/pam.d/ly-screensaver, falling back to "login").
+ * On success the program exits 0. No other key exits the locker;
  * --tty additionally honors Ctrl-C for testing convenience.
  */
 
@@ -53,7 +52,7 @@
 #include <unistd.h>
 
 #define PROGRAM_NAME "ly-screensaver"
-#define PROGRAM_VERSION "0.3.0"
+#define PROGRAM_VERSION "0.4.0"
 
 /*
  * Geometry mirrors ly exactly (see ly src/main.zig + ly-ui Box.zig):
@@ -94,6 +93,7 @@ typedef struct {
 
 static volatile sig_atomic_t g_terminate = 0;
 static const char *g_consolefont = NULL;
+static const char *g_session = "xfce";
 
 static void on_signal(int sig)
 {
@@ -139,7 +139,7 @@ static void state_init(saver_state_t *st)
 	if (gethostname(st->hostname, sizeof(st->hostname)) != 0)
 		snprintf(st->hostname, sizeof(st->hostname), "%s", "localhost");
 	st->hostname[sizeof(st->hostname) - 1] = '\0';
-	st->session = "xfce";
+	st->session = g_session;
 	st->error = NULL;
 	/* Best effort: keep the secret out of swap. */
 	(void)mlock(st->password, sizeof(st->password));
@@ -208,7 +208,7 @@ static int pam_try_service(const char *service, saver_state_t *st)
 
 static bool authenticate(saver_state_t *st)
 {
-	if (pam_try_service("xfce4-screensaver", st) == PAM_SUCCESS)
+	if (pam_try_service("ly-screensaver", st) == PAM_SUCCESS)
 		return true;
 	return pam_try_service("login", st) == PAM_SUCCESS;
 }
@@ -776,13 +776,45 @@ static void x11_draw(x11_ctx_t *ctx, int width, int height,
 }
 
 /*
- * Resolve the console font ly uses: $LY_CONSOLEFONT, --consolefont,
- * /etc/vconsole.conf FONT=, then the running default.
+ * Resolve the console font ly uses. Search order:
+ *   1. --consolefont path (explicit override)
+ *   2. FONT= from /etc/vconsole.conf (systemd distros: Arch, Fedora, ...)
+ *      looked up in every known console font directory
+ *   3. well-known 8x16 defaults in every known directory
+ * Known directories cover Arch/Fedora/Gentoo (/usr/share/kbd/...) and
+ * Debian/Ubuntu (/usr/share/consolefonts from console-setup).
  */
-static int vconsole_font_path(char *buf, size_t len)
+static int font_in_dirs(char *buf, size_t len, const char *name)
+{
+	static const char *const dirs[] = {
+		"/usr/share/kbd/consolefonts",
+		"/usr/share/consolefonts",
+		"/usr/lib/kbd/consolefonts",
+		NULL,
+	};
+	static const char *const exts[] = {
+		".psfu.gz",
+		".psf.gz",
+		".gz",
+		NULL,
+	};
+
+	for (size_t d = 0; dirs[d] != NULL; d++) {
+		for (size_t e = 0; exts[e] != NULL; e++) {
+			int n = snprintf(buf, len, "%s/%s%s", dirs[d],
+					 name, exts[e]);
+
+			if (n > 0 && (size_t)n < len && access(buf, R_OK) == 0)
+				return 0;
+		}
+	}
+	return -1;
+}
+
+static int console_font_path(char *buf, size_t len)
 {
 	FILE *fp = fopen("/etc/vconsole.conf", "r");
-	char name[128] = "default8x16";
+	char name[128] = "";
 
 	if (fp != NULL) {
 		char line[256];
@@ -803,20 +835,18 @@ static int vconsole_font_path(char *buf, size_t len)
 		}
 		fclose(fp);
 	}
-	if (name[0] == '\0')
-		snprintf(name, sizeof(name), "%s", "default8x16");
 
-	const char *const cands[] = {
-		"/usr/share/kbd/consolefonts/%s.psfu.gz",
-		"/usr/share/kbd/consolefonts/%s.psf.gz",
-		"/usr/share/kbd/consolefonts/%s.gz",
+	if (name[0] != '\0' && font_in_dirs(buf, len, name) == 0)
+		return 0;
+
+	static const char *const fallbacks[] = {
+		"default8x16",
+		"latarcyrheb-sun16",
 		NULL,
 	};
 
-	for (size_t i = 0; cands[i] != NULL; i++) {
-		int n = snprintf(buf, len, cands[i], name);
-
-		if (n > 0 && (size_t)n < len && access(buf, R_OK) == 0)
+	for (size_t i = 0; fallbacks[i] != NULL; i++) {
+		if (font_in_dirs(buf, len, fallbacks[i]) == 0)
 			return 0;
 	}
 	return -1;
@@ -887,7 +917,7 @@ static int run_x11(Window parent)
 				XCloseDisplay(dpy);
 				return EXIT_FAILURE;
 			}
-		} else if (vconsole_font_path(path, sizeof(path)) == 0 &&
+		} else if (console_font_path(path, sizeof(path)) == 0 &&
 			   psf_load(&ctx.font, path) == 0) {
 			/* exact console font ly uses */
 		} else if (psf_load(&ctx.font,
@@ -1003,10 +1033,12 @@ static void usage(const char *argv0)
 {
 	printf("Usage: %s [--tty | -root | -window-id ID] [options]\n"
 	       "  --tty             termbox2 fullscreen (testing, Ctrl-C exits)\n"
-	       "  -root             X11 fullscreen saver (xfce4-screensaver)\n"
+	       "  -root             X11 fullscreen standalone lock\n"
 	       "  -window-id W      X11 preview into window W\n"
 	       "  --consolefont P   console .psf(.gz) to blit "
-	       "(default: /etc/vconsole.conf FONT)\n",
+	       "(default: distro console font)\n"
+	       "  --session NAME    session label shown in the box "
+	       "(default: xfce)\n",
 	       argv0);
 }
 
@@ -1045,6 +1077,8 @@ int main(int argc, char *argv[])
 		} else if ((strcmp(argv[i], "--consolefont") == 0 ||
 			    strcmp(argv[i], "--font") == 0) && i + 1 < argc) {
 			g_consolefont = argv[++i];
+		} else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
+			g_session = argv[++i];
 		} else {
 			fprintf(stderr, PROGRAM_NAME ": unknown option '%s'\n",
 				argv[i]);

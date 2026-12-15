@@ -1,0 +1,6 @@
+#%PAM-1.0
+# ly-screensaver: verify the invoking user's own password.
+# Installed by `make install`. Falls back to the "login" service
+# if this file is missing.
+auth        include     login
+account     include     login
