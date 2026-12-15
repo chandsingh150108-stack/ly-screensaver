@@ -44,6 +44,7 @@ struct wl_app {
 	psf_t font;
 	int sig_pipe[2];
 	bool locked;     /* lock object is live */
+	bool lock_active; /* compositor confirmed the session is locked */
 	bool done;       /* main loop should exit */
 	int exit_status; /* process exit code */
 	bool unlocked;   /* auth succeeded, unlock requested */
@@ -201,6 +202,7 @@ static void lock_locked(void *data, struct ext_session_lock_v1 *lock)
 	struct wl_output_state *out;
 
 	(void)lock;
+	app->lock_active = true;
 	wl_list_for_each(out, &app->outputs, link)
 		make_surface_for_output(app, out);
 }
@@ -241,8 +243,9 @@ static void output_geometry(void *data, struct wl_output *output, int32_t x,
 	(void)transform;
 }
 
-/* Create the lock surface for an output with a known mode, draw the
- * first frame and commit it so the compositor can configure us. */
+/* Create the lock surface for an output with a known mode. The first
+ * frame is drawn only after the compositor's initial configure + ack:
+ * committing before the first ack is a protocol error. */
 static void make_surface_for_output(struct wl_app *app,
 				    struct wl_output_state *out)
 {
@@ -262,8 +265,9 @@ static void make_surface_for_output(struct wl_app *app,
 						 &lock_surface_listener,
 						 out);
 	out->surface_made = true;
-	if (make_shm_buffer(app, out, out->width, out->height) == 0)
-		render_output(app, out);
+	/* No buffer/commit yet: the compositor's first configure drives
+	 * buffer creation, ack and the initial frame (see
+	 * lock_surface_configure). */
 }
 
 static void output_mode(void *data, struct wl_output *output, uint32_t flags,
@@ -721,8 +725,13 @@ fail_loop:
 			free(out);
 		}
 	}
-	if (app.lock != NULL)
-		ext_session_lock_v1_destroy(app.lock);
+	if (app.lock != NULL) {
+		if (app.lock_active && !app.unlocked)
+			ext_session_lock_v1_unlock_and_destroy(app.lock);
+		else
+			ext_session_lock_v1_destroy(app.lock);
+		app.lock = NULL;
+	}
 	if (app.keyboard != NULL)
 		wl_keyboard_destroy(app.keyboard);
 	if (app.xkb_state != NULL)
