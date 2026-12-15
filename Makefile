@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
-CFLAGS += -std=c11 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L
-LDLIBS = -lX11 -lpam
+CFLAGS += -std=c11 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L $(shell pkg-config --cflags xft 2>/dev/null)
+LDLIBS = -lX11 -lpam $(shell pkg-config --libs xft 2>/dev/null || echo "-lXft -lfontconfig")
 
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin

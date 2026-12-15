@@ -39,7 +39,9 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/Xft/Xft.h>
 #include <X11/keysym.h>
+#include <fontconfig/fontconfig.h>
 
 #include <pwd.h>
 #include <security/pam_appl.h>
@@ -52,7 +54,9 @@
 #include <unistd.h>
 
 #define PROGRAM_NAME "ly-screensaver"
-#define PROGRAM_VERSION "0.1.0"
+#define PROGRAM_VERSION "0.2.0"
+#define DEFAULT_FONT "monospace"
+#define DEFAULT_FONT_SIZE 22.0
 
 /* Visuals mirror ly's defaults in /etc/ly/config.ini. */
 #define INPUT_LEN 34
@@ -73,6 +77,8 @@ typedef struct {
 } saver_state_t;
 
 static volatile sig_atomic_t g_terminate = 0;
+static double g_font_size = DEFAULT_FONT_SIZE;
+static const char *g_font_name = DEFAULT_FONT;
 
 static void on_signal(int sig)
 {
@@ -319,12 +325,27 @@ static int run_tty(void)
 
 /* --- X11 backend (-root / -window-id) --- */
 
-static void x11_draw_row(Display *dpy, Window win, GC gc, XFontStruct *font,
-			 int x0, int y0, int cell_h, int index,
+typedef struct {
+	Display *dpy;
+	int screen;
+	Window win;
+	GC gc;
+	XftDraw *draw;
+	XftFont *font;
+	XftColor white;
+	XftColor red;
+	int cell_w;
+	int cell_h;
+} x11_ctx_t;
+
+static void x11_draw_row(x11_ctx_t *ctx, int x0, int y0, int index,
 			 const char *text, bool is_error)
 {
 	char row[BOX_W + 1];
-	int baseline = y0 + (index + 1) * cell_h - font->descent;
+	int baseline = y0 + (index + 1) * ctx->cell_h -
+		       (int)ctx->font->descent;
+	const FcChar8 *str;
+	XftColor *color = is_error ? &ctx->red : &ctx->white;
 
 	row[0] = '|';
 	row[1] = ' ';
@@ -335,58 +356,44 @@ static void x11_draw_row(Display *dpy, Window win, GC gc, XFontStruct *font,
 	row[3 + INPUT_LEN + 2] = '|';
 	row[BOX_W] = '\0';
 
-	if (is_error) {
-		XColor red = { .red = 65535, .green = 0, .blue = 0,
-			       .flags = DoRed | DoGreen | DoBlue };
-		Colormap cmap = DefaultColormap(dpy, DefaultScreen(dpy));
-
-		if (XAllocColor(dpy, cmap, &red))
-			XSetForeground(dpy, gc, red.pixel);
-	}
-	XDrawString(dpy, win, gc, x0, baseline, row, BOX_W);
-	if (is_error)
-		XSetForeground(dpy, gc, WhitePixel(dpy, DefaultScreen(dpy)));
+	str = (const FcChar8 *)row;
+	XftDrawStringUtf8(ctx->draw, color, ctx->font, x0, baseline, str,
+			  BOX_W);
 }
 
-static void x11_draw(Display *dpy, Window win, GC gc, XFontStruct *font,
-		     int width, int height, const saver_state_t *st)
+static void x11_draw(x11_ctx_t *ctx, int width, int height,
+		     const saver_state_t *st)
 {
 	char line[INPUT_LEN + 1];
 	char masked[MAX_PASSWORD + 1];
-	int cell_w = XTextWidth(font, "M", 1);
-	int cell_h = font->ascent + font->descent;
-	int box_w;
-	int box_h;
-	int x0;
-	int y0;
+	int box_w = BOX_W * ctx->cell_w;
+	int box_h = BOX_H * ctx->cell_h;
+	int x0 = (width - box_w) / 2;
+	int y0 = (height - box_h) / 2;
 	int r;
 
-	if (cell_w <= 0)
-		cell_w = 8;
-	if (cell_h <= 0)
-		cell_h = 16;
+	XSetForeground(ctx->dpy, ctx->gc,
+		       BlackPixel(ctx->dpy, ctx->screen));
+	XFillRectangle(ctx->dpy, ctx->win, ctx->gc, 0, 0,
+		       (unsigned int)width, (unsigned int)height);
+	XSetForeground(ctx->dpy, ctx->gc,
+		       WhitePixel(ctx->dpy, ctx->screen));
 
-	XSetForeground(dpy, gc, BlackPixel(dpy, DefaultScreen(dpy)));
-	XFillRectangle(dpy, win, gc, 0, 0, (unsigned int)width,
-		       (unsigned int)height);
-	XSetForeground(dpy, gc, WhitePixel(dpy, DefaultScreen(dpy)));
-
-	box_w = BOX_W * cell_w;
-	box_h = BOX_H * cell_h;
-	x0 = (width - box_w) / 2;
-	y0 = (height - box_h) / 2;
 	if (x0 < 0)
 		x0 = 0;
 	if (y0 < 0)
 		y0 = 0;
 
-	XDrawRectangle(dpy, win, gc, x0, y0, (unsigned int)(box_w - 1),
+	XSetLineAttributes(ctx->dpy, ctx->gc, 2, LineSolid, CapButt,
+			   JoinMiter);
+	XDrawRectangle(ctx->dpy, ctx->win, ctx->gc, x0, y0,
+		       (unsigned int)(box_w - 1),
 		       (unsigned int)(box_h - 1));
 
 	r = 1 + MARGIN_V;
 
 	format_field(line, "login: ", st->login);
-	x11_draw_row(dpy, win, gc, font, x0, y0, cell_h, r++, line, false);
+	x11_draw_row(ctx, x0, y0, r++, line, false);
 
 	if (st->show_password) {
 		format_field(line, "password: ", st->password);
@@ -396,27 +403,40 @@ static void x11_draw(Display *dpy, Window win, GC gc, XFontStruct *font,
 		masked[st->password_len] = '\0';
 		format_field(line, "password: ", masked);
 	}
-	x11_draw_row(dpy, win, gc, font, x0, y0, cell_h, r++, line, false);
+	x11_draw_row(ctx, x0, y0, r++, line, false);
 
 	format_field(line, "session: ", st->session);
-	x11_draw_row(dpy, win, gc, font, x0, y0, cell_h, r++, line, false);
+	x11_draw_row(ctx, x0, y0, r++, line, false);
 
 	format_field(line, "", st->error != NULL ? st->error : "");
-	x11_draw_row(dpy, win, gc, font, x0, y0, cell_h, r++, line,
-		     st->error != NULL);
+	x11_draw_row(ctx, x0, y0, r++, line, st->error != NULL);
 
 	format_field(line, "", "F1 shutdown  F2 reboot  F7 show");
-	x11_draw_row(dpy, win, gc, font, x0, y0, cell_h, r++, line, false);
+	x11_draw_row(ctx, x0, y0, r++, line, false);
 
-	XFlush(dpy);
+	XFlush(ctx->dpy);
+}
+
+static int x11_measure_cells(Display *dpy, XftFont *font, int *cell_w,
+			     int *cell_h)
+{
+	XGlyphInfo extents;
+	const FcChar8 *sample = (const FcChar8 *)"M";
+
+	XftTextExtentsUtf8(dpy, font, sample, 1, &extents);
+	*cell_w = (int)extents.xOff;
+	*cell_h = (int)(font->ascent + font->descent);
+	if (*cell_w <= 0 || *cell_h <= 0)
+		return -1;
+	return 0;
 }
 
 static int run_x11(Window parent)
 {
 	Display *dpy = XOpenDisplay(NULL);
 	saver_state_t st;
-	XFontStruct *font = NULL;
-	GC gc;
+	x11_ctx_t ctx;
+	char pattern[256];
 	Window win = parent;
 	int width = 800;
 	int height = 600;
@@ -459,28 +479,68 @@ static int run_x11(Window parent)
 		}
 	}
 
-	font = XLoadQueryFont(dpy, "fixed");
-	if (font == NULL)
-		font = XLoadQueryFont(dpy, "9x15");
-	if (font == NULL) {
-		fprintf(stderr, PROGRAM_NAME ": cannot load fixed font\n");
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.dpy = dpy;
+	ctx.screen = screen;
+	ctx.win = win;
+	snprintf(pattern, sizeof(pattern), "%s:size=%.1f", g_font_name,
+		 g_font_size);
+	ctx.font = XftFontOpenName(dpy, screen, pattern);
+	if (ctx.font == NULL) {
+		fprintf(stderr, PROGRAM_NAME ": cannot load font '%s'\n",
+			pattern);
+		if (parent == 0)
+			XDestroyWindow(dpy, win);
+		XCloseDisplay(dpy);
+		return EXIT_FAILURE;
+	}
+	if (x11_measure_cells(dpy, ctx.font, &ctx.cell_w, &ctx.cell_h) != 0) {
+		fprintf(stderr, PROGRAM_NAME ": cannot measure font\n");
+		XftFontClose(dpy, ctx.font);
 		if (parent == 0)
 			XDestroyWindow(dpy, win);
 		XCloseDisplay(dpy);
 		return EXIT_FAILURE;
 	}
 
-	gc = XCreateGC(dpy, win, 0, NULL);
-	XSetFont(dpy, gc, font->fid);
-	XSetForeground(dpy, gc, WhitePixel(dpy, screen));
-	XSetBackground(dpy, gc, BlackPixel(dpy, screen));
+	ctx.gc = XCreateGC(dpy, win, 0, NULL);
+	XSetForeground(dpy, ctx.gc, WhitePixel(dpy, screen));
+	XSetBackground(dpy, ctx.gc, BlackPixel(dpy, screen));
+	ctx.draw = XftDrawCreate(dpy, win,
+				 DefaultVisual(dpy, screen),
+				 DefaultColormap(dpy, screen));
+	if (ctx.draw == NULL) {
+		fprintf(stderr, PROGRAM_NAME ": cannot create Xft draw\n");
+		XFreeGC(dpy, ctx.gc);
+		XftFontClose(dpy, ctx.font);
+		if (parent == 0)
+			XDestroyWindow(dpy, win);
+		XCloseDisplay(dpy);
+		return EXIT_FAILURE;
+	}
+	if (!XftColorAllocName(dpy, DefaultVisual(dpy, screen),
+			       DefaultColormap(dpy, screen), "white",
+			       &ctx.white) ||
+	    !XftColorAllocName(dpy, DefaultVisual(dpy, screen),
+			       DefaultColormap(dpy, screen), "red",
+			       &ctx.red)) {
+		fprintf(stderr, PROGRAM_NAME ": cannot allocate colors\n");
+		XftDrawDestroy(ctx.draw);
+		XFreeGC(dpy, ctx.gc);
+		XftFontClose(dpy, ctx.font);
+		if (parent == 0)
+			XDestroyWindow(dpy, win);
+		XCloseDisplay(dpy);
+		return EXIT_FAILURE;
+	}
+
 	XSelectInput(dpy, win, ExposureMask | KeyPressMask | StructureNotifyMask);
 
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 
 	state_init(&st);
-	x11_draw(dpy, win, gc, font, width, height, &st);
+	x11_draw(&ctx, width, height, &st);
 
 	while (!g_terminate && locked) {
 		XEvent ev;
@@ -491,7 +551,7 @@ static int run_x11(Window parent)
 				width = ((XConfigureEvent *)&ev)->width;
 				height = ((XConfigureEvent *)&ev)->height;
 			}
-			x11_draw(dpy, win, gc, font, width, height, &st);
+			x11_draw(&ctx, width, height, &st);
 		} else if (ev.type == KeyPress) {
 			KeySym sym = XLookupKeysym(&ev.xkey, 0);
 			char buf[32];
@@ -523,13 +583,18 @@ static int run_x11(Window parent)
 					st.error = NULL;
 				}
 			}
-			x11_draw(dpy, win, gc, font, width, height, &st);
+			x11_draw(&ctx, width, height, &st);
 		}
 	}
 
 	state_release(&st);
-	XFreeGC(dpy, gc);
-	XFreeFont(dpy, font);
+	XftColorFree(dpy, DefaultVisual(dpy, screen),
+		     DefaultColormap(dpy, screen), &ctx.white);
+	XftColorFree(dpy, DefaultVisual(dpy, screen),
+		     DefaultColormap(dpy, screen), &ctx.red);
+	XftDrawDestroy(ctx.draw);
+	XFreeGC(dpy, ctx.gc);
+	XftFontClose(dpy, ctx.font);
 	if (parent == 0) {
 		XUngrabKeyboard(dpy, CurrentTime);
 		XUngrabPointer(dpy, CurrentTime);
@@ -543,11 +608,13 @@ static int run_x11(Window parent)
 
 static void usage(const char *argv0)
 {
-	printf("Usage: %s [--tty | -root | -window-id ID] [--help]\n"
-	       "  --tty         termbox2 fullscreen (testing, Ctrl-C exits)\n"
-	       "  -root         X11 fullscreen saver (xfce4-screensaver)\n"
-	       "  -window-id W  X11 preview into window W\n",
-	       argv0);
+	printf("Usage: %s [--tty | -root | -window-id ID] [options]\n"
+	       "  --tty             termbox2 fullscreen (testing, Ctrl-C exits)\n"
+	       "  -root             X11 fullscreen saver (xfce4-screensaver)\n"
+	       "  -window-id W      X11 preview into window W\n"
+	       "  --font NAME       Xft font (default: %s)\n"
+	       "  --font-size PTS   Xft size in points (default: %.1f)\n",
+	       argv0, DEFAULT_FONT, DEFAULT_FONT_SIZE);
 }
 
 int main(int argc, char *argv[])
@@ -582,6 +649,19 @@ int main(int argc, char *argv[])
 			    strcmp(argv[i], "--display") == 0) &&
 			   i + 1 < argc) {
 			i++; /* xscreensaver compatibility: ignored */
+		} else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
+			g_font_name = argv[++i];
+		} else if (strcmp(argv[i], "--font-size") == 0 &&
+			   i + 1 < argc) {
+			char *end = NULL;
+
+			g_font_size = strtod(argv[++i], &end);
+			if (end == argv[i] || *end != '\0' ||
+			    g_font_size < 6.0 || g_font_size > 72.0) {
+				fprintf(stderr,
+					PROGRAM_NAME ": invalid font size\n");
+				return EXIT_FAILURE;
+			}
 		} else {
 			fprintf(stderr, PROGRAM_NAME ": unknown option '%s'\n",
 				argv[i]);

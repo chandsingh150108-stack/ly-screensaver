@@ -50,7 +50,15 @@ Strict build (what CI should run):
 
 ```sh
 cc -std=c11 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L \
-  -o ly-screensaver src/main.c -lX11 -lpam
+  $(pkg-config --cflags xft) \
+  -o ly-screensaver src/main.c -lX11 -lpam $(pkg-config --libs xft)
+```
+
+Bigger/smaller text (X11 only; TTY size follows the terminal font):
+
+```sh
+ly-screensaver -root --font-size 26
+ly-screensaver -root --font monospace --font-size 18
 ```
 
 ## Install
