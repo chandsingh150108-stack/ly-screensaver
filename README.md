@@ -10,10 +10,10 @@ A very small TUI screen locker/saver that looks like the
 ```
 F1 shutdown F2 reboot F6 increase brightness F5 decrease brightness F7 toggle password
                 ┌───────────────────────────────────────────────┐
-                │arch                                           │
-                │x11      xfce                                  │
-                │login    chand                                 │
-                │password ****                                  │
+                │  arch                                         │
+                │  x11      xfce                                │
+                │  login    chand                               │
+                │  password ****█                               │
                 │                                               │
                 │                                               │
                 │                                               │
@@ -26,6 +26,9 @@ Pixel-for-pixel the ly greeter with stock `/etc/ly/config.ini`:
 same version line position. The X11 backend blits glyphs straight from
 your console font (`/etc/vconsole.conf` `FONT`, here `default8x16`),
 so letterforms and 8x16 metrics are identical to the TTY greeter.
+Verified by rendering into a test window, reading it back with
+`XGetImage`, and comparing every border/label pixel against the font
+file: bit-identical.
 
 ## Features
 
@@ -72,10 +75,31 @@ cc -std=c11 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L \
 Use a different console font (default follows `/etc/vconsole.conf`):
 
 ```sh
-ly-screensaver -root --consolefont /usr/share/kbd/consolefonts/ter-116n.psf.gz
+ly-screensaver -root --consolefont /usr/share/kbd/consolefonts/latarcyrheb-sun16.psfu.gz
 ```
 
-## Install
+## Use standalone (no xfce4-screensaver)
+
+```sh
+cp ly-screensaver ~/.local/bin/
+timeout 10 ~/.local/bin/ly-screensaver -root  # safe test, auto-exits
+
+# route XFCE locking to it
+xfconf-query -c xfce4-session -p /general/LockCommand \
+  -s "$HOME/.local/bin/ly-screensaver -root" --create -t string
+
+# stop + disable the old daemon
+xfce4-screensaver-command --exit
+mkdir -p ~/.config/autostart
+cp /etc/xdg/autostart/xfce4-screensaver.desktop ~/.config/autostart/
+echo "Hidden=true" >> ~/.config/autostart/xfce4-screensaver.desktop
+```
+
+`xflock4` (`Ctrl+Alt+L`) now locks with the ly box. Unlock with your
+login password + `Enter`. (`F1`/`F2`/`F5`/`F6` report `disabled in
+saver` by design; `F7` reveals the password.)
+
+## Use as an xfce4-screensaver theme
 
 System-wide (saver + `PATH` + desktop entry):
 
