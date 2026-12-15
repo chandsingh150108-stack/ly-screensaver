@@ -7,10 +7,12 @@ A very small TUI screen locker/saver that looks like the
 > This project is not affiliated with or endorsed by ly; it only borrows
 > the stark centered-box aesthetic. Thanks to the ly authors for the design.
 
+![ly-screensaver lock screen](screenshot.png)
+
 ```
 F1 shutdown F2 reboot F6 increase brightness F5 decrease brightness F7 toggle password
                 ┌───────────────────────────────────────────────┐
-                │  arch                                         │
+                │  chand                                        │
                 │  x11      xfce                                │
                 │  login    chand                               │
                 │  password ****█                               │
@@ -20,6 +22,10 @@ F1 shutdown F2 reboot F6 increase brightness F5 decrease brightness F7 toggle pa
                 └───────────────────────────────────────────────┘
 ly-screensaver 0.3.0
 ```
+
+Close-up (2x) of the box, blitted from `default8x16`:
+
+![box close-up](screenshot-box.png)
 
 Pixel-for-pixel the ly greeter with stock `/etc/ly/config.ini`:
 47x9 inner box (49x11 with borders), same rows, same corner hints,
