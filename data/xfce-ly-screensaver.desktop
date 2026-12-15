@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Ly Screensaver
+Comment=Minimal ly-inspired TUI lock (login/password, F7 to reveal)
+Exec=ly-screensaver -root
+TryExec=ly-screensaver
+Categories=Screensaver;
