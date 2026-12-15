@@ -2,7 +2,7 @@
 
 A standalone TUI screen locker that looks exactly like the
 [ly](https://github.com/fairyglade/ly) greeter. No desktop environment
-or screensaver daemon required: just X11, PAM and a console font.
+or screensaver daemon required: just X11 or Wayland, PAM and a console font.
 
 > Inspired by ly, the TUI display manager by fairyglade and contributors.
 > This project is not affiliated with or endorsed by ly; it only borrows
@@ -21,7 +21,7 @@ F1 shutdown F2 reboot F6 increase brightness F5 decrease brightness F7 toggle pa
                 │                                               │
                 │                                               │
                 └───────────────────────────────────────────────┘
-ly-screensaver 0.4.0
+ly-screensaver 0.5.0
 ```
 
 Close-up (2x) of the box, blitted from `default8x16`:
@@ -30,9 +30,10 @@ Close-up (2x) of the box, blitted from `default8x16`:
 
 Pixel-for-pixel the ly greeter with stock `/etc/ly/config.ini`:
 47x9 inner box (49x11 with borders), same rows, same corner hints,
-same version line position. The X11 backend blits glyphs straight from
-your console font (`/etc/vconsole.conf` `FONT`, here `default8x16`),
-so letterforms and 8x16 metrics are identical to the TTY greeter.
+same version line position. The X11 and Wayland backends blit glyphs
+straight from your console font (`/etc/vconsole.conf` `FONT`, here
+`default8x16`), so letterforms and 8x16 metrics are identical to the
+TTY greeter.
 Verified by rendering into a test window, reading it back with
 `XGetImage`, and comparing every border/label pixel against the font
 file: bit-identical.
@@ -42,10 +43,12 @@ file: bit-identical.
 - Centered box, white on black, `input_len 34` with `2x1` margins,
   matching stock `ly` (`/etc/ly/config.ini`: `blank_box=true`,
   `asterisk=*`, `animation=none`, no clock).
-- Two backends sharing one layout:
+- Three backends sharing one layout:
   - `--tty`: termbox2 fullscreen for TTY development.
   - `-root` / `-window-id`: minimal X11 fullscreen lock
     (no GTK/Xft/screensaver-daemon dependency).
+  - `--wayland`: native Wayland lock via `ext-session-lock-v1`
+    (Sway, Hyprland, Wayfire, niri, ...), software-rendered shm.
 - Real locking via PAM (own `ly-screensaver` service, installed to
   `/etc/pam.d/`, fallback `login`). Success exits 0; nothing else
   dismisses the locker.
@@ -60,6 +63,8 @@ file: bit-identical.
 
 - C11 compiler (`cc`/`gcc`), `make`
 - `libX11` headers, `libpam` headers, `zlib` (reads `.psf.gz`)
+- For Wayland: `wayland-client`, `wayland-protocols`, `xkbcommon`,
+  `wayland-scanner` (auto-detected; `make WAYLAND=0` to skip)
 - `termbox2.h` is vendored under `vendor/` (MIT, see header)
 - A Linux console font, e.g.
   `/usr/share/kbd/consolefonts/default8x16.psfu.gz` (package `kbd`)
@@ -76,8 +81,11 @@ Strict build (what CI should run):
 
 ```sh
 cc -std=c11 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L \
-  -o ly-screensaver src/main.c -lX11 -lpam -lz
+  -o ly-screensaver src/main.c src/shared.c -lX11 -lpam -lz
 ```
+
+Wayland objects and protocol code are generated into `gen/` (git-ignored)
+when the Wayland toolchain is present.
 
 Use a different console font (default follows `/etc/vconsole.conf`):
 
@@ -124,6 +132,27 @@ echo "Hidden=true" >> ~/.config/autostart/xfce4-screensaver.desktop
 `xflock4` (`Ctrl+Alt+L`) then locks with the ly box. Unlock with your
 login password + `Enter`. (`F1`/`F2`/`F5`/`F6` report `disabled in
 saver` by design; `F7` reveals the password.)
+
+## Use on Wayland
+
+```sh
+ly-screensaver --wayland   # fullscreen lock on every output
+```
+
+The backend is picked automatically: Wayland when `WAYLAND_DISPLAY`
+is set, X11 otherwise (`--tty`/`-root`/`-window-id`/`--wayland` force
+one). Locking uses `ext-session-lock-v1`, so the compositor must
+support it (Sway, Hyprland, Wayfire, niri and other wlroots-based
+compositors do; GNOME does not). Multi-output is handled: one lock
+surface per output, same pixels everywhere.
+
+Wayland notes and limits:
+
+- No key repeat yet; every physical press is one event.
+- HiDPI outputs render at scale 1 (small but crisp) for now.
+- `--dump-ppm out.ppm [WxH]` renders the lock screen without any
+  display server; CI compares it pixel-for-pixel against the console
+  font, exactly like the X11 `XGetImage` check.
 
 Options: `--session NAME` changes the session label (default `xfce`),
 `--consolefont PATH` overrides the console-font lookup, which covers

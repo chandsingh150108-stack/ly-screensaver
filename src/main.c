@@ -26,6 +26,7 @@
  *   --tty         termbox2 fullscreen window (development / TTY testing)
  *   -root         X11 fullscreen override-redirect window (standalone lock)
  *   -window-id W  draw into an existing X window W (preview / testing)
+ *   --wayland     Wayland fullscreen lock via ext-session-lock-v1
  *
  * Authentication is done via PAM (service "ly-screensaver", installed
  * as /etc/pam.d/ly-screensaver, falling back to "login").
@@ -36,195 +37,26 @@
 #define TB_IMPL
 #include "../vendor/termbox2.h"
 
+#include "shared.h"
+
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
-#include <zlib.h>
 
-#include <pwd.h>
-#include <security/pam_appl.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
-#define PROGRAM_NAME "ly-screensaver"
-#define PROGRAM_VERSION "0.4.0"
-
-/*
- * Geometry mirrors ly exactly (see ly src/main.zig + ly-ui Box.zig):
- *   inner width  = 2*margin_h + input_len + 1 + labels_max_length = 47
- *   inner height = 7 + 2*margin_v = 9
- * Borders are drawn one cell outside the inner box, so on screen the
- * whole thing spans 49x11 cells. Content rows live at inner origin +
- * (margin_h, margin_v); each row is labels_max_length + 1 + input_len
- * = 43 cells. With the stock en labels ("password" is longest at 8):
- *   row 0: hostname (info line; red error text on failure)
- *   row 1: "x11      <session>"
- *   row 2: "login    <user>"
- *   row 3: "password <****>" + hardware cursor
- *   rows 4-6: blank
- */
-#define INPUT_LEN 34
-#define MARGIN_H 2
-#define MARGIN_V 1
-#define LABELS_MAX 8
-#define CONTENT_W (LABELS_MAX + 1 + INPUT_LEN) /* 43 */
-#define INNER_W (CONTENT_W + (MARGIN_H * 2))   /* 47 */
-#define INNER_H (7 + (MARGIN_V * 2))           /* 9 */
-#define MAX_PASSWORD 256
-#define MAX_LOGIN 64
-#define MAX_HOST 256
-
-/* Blitted console glyphs are always 8x16 cells, exactly like ly. */
-
-typedef struct {
-	char login[MAX_LOGIN];
-	char password[MAX_PASSWORD + 1];
-	size_t password_len;
-	bool show_password;
-	char hostname[MAX_HOST];
-	const char *session;
-	const char *error;
-} saver_state_t;
-
-static volatile sig_atomic_t g_terminate = 0;
-static const char *g_consolefont = NULL;
-static const char *g_session = "xfce";
+volatile sig_atomic_t g_terminate = 0;
+const char *g_consolefont = NULL;
+const char *g_session = "xfce";
 
 static void on_signal(int sig)
 {
 	(void)sig;
 	g_terminate = 1;
-}
-
-/* Securely erase a password buffer. */
-static void password_wipe(saver_state_t *st)
-{
-	volatile char *p = (volatile char *)st->password;
-	for (size_t i = 0; i < sizeof(st->password); i++)
-		p[i] = '\0';
-	st->password_len = 0;
-}
-
-static void format_row(char *buf, const char *label, const char *value)
-{
-	size_t n = 0;
-
-	for (size_t i = 0; label[i] != '\0' && n < LABELS_MAX; i++)
-		buf[n++] = label[i];
-	while (n < LABELS_MAX)
-		buf[n++] = ' ';
-	buf[n++] = ' ';
-	for (size_t i = 0; i < INPUT_LEN && value[i] != '\0'; i++)
-		buf[n++] = value[i];
-	while (n < CONTENT_W)
-		buf[n++] = ' ';
-	buf[n] = '\0';
-}
-
-static void state_init(saver_state_t *st)
-{
-	struct passwd *pw;
-
-	memset(st, 0, sizeof(*st));
-	pw = getpwuid(getuid());
-	if (pw != NULL && pw->pw_name != NULL)
-		snprintf(st->login, sizeof(st->login), "%s", pw->pw_name);
-	else
-		snprintf(st->login, sizeof(st->login), "%s", "user");
-	if (gethostname(st->hostname, sizeof(st->hostname)) != 0)
-		snprintf(st->hostname, sizeof(st->hostname), "%s", "localhost");
-	st->hostname[sizeof(st->hostname) - 1] = '\0';
-	st->session = g_session;
-	st->error = NULL;
-	/* Best effort: keep the secret out of swap. */
-	(void)mlock(st->password, sizeof(st->password));
-}
-
-static void state_release(saver_state_t *st)
-{
-	password_wipe(st);
-	(void)munlock(st->password, sizeof(st->password));
-}
-
-/* --- PAM authentication --- */
-
-struct pam_closure {
-	saver_state_t *state;
-};
-
-static int pam_converse(int nmsg, const struct pam_message **msg,
-			struct pam_response **resp, void *appdata)
-{
-	struct pam_closure *closure = (struct pam_closure *)appdata;
-	struct pam_response *answers;
-
-	if (closure == NULL || closure->state == NULL)
-		return PAM_CONV_ERR;
-
-	answers = calloc((size_t)nmsg, sizeof(*answers));
-	if (answers == NULL)
-		return PAM_CONV_ERR;
-
-	for (int i = 0; i < nmsg; i++) {
-		if (msg[i]->msg_style == PAM_PROMPT_ECHO_OFF ||
-		    msg[i]->msg_style == PAM_PROMPT_ECHO_ON) {
-			answers[i].resp = strdup(closure->state->password);
-			if (answers[i].resp == NULL) {
-				for (int j = 0; j < i; j++)
-					free(answers[j].resp);
-				free(answers);
-				return PAM_CONV_ERR;
-			}
-		} else {
-			answers[i].resp = NULL;
-		}
-	}
-
-	*resp = answers;
-	return PAM_SUCCESS;
-}
-
-static int pam_try_service(const char *service, saver_state_t *st)
-{
-	pam_handle_t *pamh = NULL;
-	struct pam_closure closure = { .state = st };
-	struct pam_conv conv = { .conv = pam_converse, .appdata_ptr = &closure };
-	int rc;
-
-	rc = pam_start(service, st->login, &conv, &pamh);
-	if (rc != PAM_SUCCESS)
-		return rc;
-	rc = pam_authenticate(pamh, 0);
-	if (rc == PAM_SUCCESS)
-		rc = pam_acct_mgmt(pamh, 0);
-	pam_end(pamh, rc);
-	return rc;
-}
-
-static bool authenticate(saver_state_t *st)
-{
-	if (pam_try_service("ly-screensaver", st) == PAM_SUCCESS)
-		return true;
-	return pam_try_service("login", st) == PAM_SUCCESS;
-}
-
-/* Copy text padded/truncated to width cells. */
-static void pad_copy(char *buf, size_t width, const char *text)
-{
-	size_t n = 0;
-
-	while (n < width && text[n] != '\0') {
-		buf[n] = text[n];
-		n++;
-	}
-	while (n < width)
-		buf[n++] = ' ';
-	buf[n] = '\0';
 }
 
 /* --- termbox2 (TTY) backend --- */
@@ -351,29 +183,25 @@ static int run_tty(void)
 		if (ev.type != TB_EVENT_KEY)
 			continue;
 		if (ev.key == TB_KEY_CTRL_C) {
-			break; /* testing escape hatch; X11 mode has none */
+			break; /* testing escape hatch; GUI modes have none */
 		} else if (ev.key == TB_KEY_ENTER) {
-			if (authenticate(&st))
+			if (locker_keypress(&st, LK_RETURN, 0))
 				break;
-			st.error = "authentication error";
 		} else if (ev.key == TB_KEY_BACKSPACE || ev.key == TB_KEY_BACKSPACE2) {
-			if (st.password_len > 0) {
-				st.password[--st.password_len] = '\0';
-				st.error = NULL;
-			}
+			locker_keypress(&st, LK_BACKSPACE, 0);
 		} else if (ev.key == TB_KEY_ESC) {
-			st.error = NULL;
+			locker_keypress(&st, LK_ESCAPE, 0);
 		} else if (ev.key == TB_KEY_F7) {
-			st.show_password = !st.show_password;
+			locker_keypress(&st, LK_F7, 0);
 		} else if (ev.key == TB_KEY_F1 || ev.key == TB_KEY_F2 ||
 			   ev.key == TB_KEY_F5 || ev.key == TB_KEY_F6) {
-			st.error = "disabled in saver";
+			uint32_t ks = ev.key == TB_KEY_F1 ? LK_F1 :
+				      ev.key == TB_KEY_F2 ? LK_F2 :
+				      ev.key == TB_KEY_F5 ? LK_F5 : LK_F6;
+
+			locker_keypress(&st, ks, 0);
 		} else if (ev.ch >= 32 && ev.ch < 127) {
-			if (st.password_len < MAX_PASSWORD) {
-				st.password[st.password_len++] = (char)ev.ch;
-				st.password[st.password_len] = '\0';
-				st.error = NULL;
-			}
+			locker_keypress(&st, 0, (uint32_t)ev.ch);
 		}
 	}
 
@@ -383,25 +211,6 @@ static int run_tty(void)
 }
 
 /* --- X11 backend (-root / -window-id) --- */
-
-/* Linux console (PSF) bitmap font, blitted verbatim. This is the same
- * file the kernel console (and ly) uses, so glyphs match pixel for
- * pixel. Only width-8 fonts are used for drawing; anything else is
- * refused. Glyphs beyond the table fall back to '?' (ly shows blanks
- * for missing cells; '?' keeps ASCII test output readable). */
-typedef struct {
-	uint8_t *glyphs;    /* nglyphs * charsize bytes */
-	uint32_t nglyphs;
-	uint32_t charsize;  /* bytes per glyph */
-	uint32_t gh;        /* glyph height in pixels (16) */
-	int box[6];         /* glyph indices for U+2500,2502,250C,2510,2514,2518 */
-	bool ascii_box;     /* no unicode box in font: use +-| like ly */
-} psf_t;
-
-/* Box glyph order: H V UL UR LL LR. */
-static const uint32_t box_cps[6] = {
-	0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518
-};
 
 typedef struct {
 	Display *dpy;
@@ -415,195 +224,6 @@ typedef struct {
 	unsigned long red;
 	int depth;
 } x11_ctx_t;
-
-static uint32_t rd32le(const uint8_t *p)
-{
-	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-/* Decode one UTF-8 codepoint. Returns bytes consumed, 0 on error. */
-static size_t utf8_decode(const uint8_t *p, size_t left, uint32_t *cp)
-{
-	if (left == 0)
-		return 0;
-	if (p[0] < 0x80) {
-		*cp = p[0];
-		return 1;
-	}
-	if ((p[0] & 0xE0) == 0xC0 && left >= 2 &&
-	    (p[1] & 0xC0) == 0x80) {
-		*cp = ((uint32_t)(p[0] & 0x1F) << 6) |
-		      (uint32_t)(p[1] & 0x3F);
-		return 2;
-	}
-	if ((p[0] & 0xF0) == 0xE0 && left >= 3 &&
-	    (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
-		*cp = ((uint32_t)(p[0] & 0x0F) << 12) |
-		      ((uint32_t)(p[1] & 0x3F) << 6) |
-		      (uint32_t)(p[2] & 0x3F);
-		return 3;
-	}
-	if ((p[0] & 0xF8) == 0xF0 && left >= 4 &&
-	    (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
-	    (p[3] & 0xC0) == 0x80) {
-		*cp = ((uint32_t)(p[0] & 0x07) << 18) |
-		      ((uint32_t)(p[1] & 0x3F) << 12) |
-		      ((uint32_t)(p[2] & 0x3F) << 6) |
-		      (uint32_t)(p[3] & 0x3F);
-		return 4;
-	}
-	return 0;
-}
-
-static void psf_free(psf_t *f)
-{
-	free(f->glyphs);
-	memset(f, 0, sizeof(*f));
-	for (size_t i = 0; i < 6; i++)
-		f->box[i] = -1;
-}
-
-/*
- * Load a Linux console font (.psf/.psfu, plain or gzipped). PSF2 with a
- * unicode table gives the real ┌─┐│└┘ glyphs; anything without a table
- * uses ly's ASCII (+-|) fallback.
- */
-static int psf_load(psf_t *f, const char *path)
-{
-	uint8_t *raw = NULL;
-	size_t raw_len = 0, raw_cap = 0;
-	gzFile gz;
-	bool have_table = false;
-	const uint8_t *table = NULL;
-	size_t table_len = 0;
-
-	memset(f, 0, sizeof(*f));
-	for (size_t i = 0; i < 6; i++)
-		f->box[i] = -1;
-
-	gz = gzopen(path, "rb");
-	if (gz == NULL)
-		return -1;
-	for (;;) {
-		if (raw_len == raw_cap) {
-			size_t ncap = raw_cap != 0 ? raw_cap * 2 : 65536;
-			uint8_t *nraw = realloc(raw, ncap);
-
-			if (nraw == NULL) {
-				free(raw);
-				gzclose(gz);
-				return -1;
-			}
-			raw = nraw;
-			raw_cap = ncap;
-		}
-		int n = gzread(gz, raw + raw_len,
-			       (unsigned int)(raw_cap - raw_len));
-
-		if (n < 0) {
-			free(raw);
-			gzclose(gz);
-			return -1;
-		}
-		if (n == 0)
-			break;
-		raw_len += (size_t)n;
-	}
-	gzclose(gz);
-
-	if (raw_len >= 32 && raw[0] == 0x72 && raw[1] == 0xB5 &&
-	    raw[2] == 0x4A && raw[3] == 0x86) {
-		uint32_t headersize = rd32le(raw + 8);
-		uint32_t flags = rd32le(raw + 12);
-		uint32_t width, bpr;
-
-		f->nglyphs = rd32le(raw + 16);
-		f->charsize = rd32le(raw + 20);
-		f->gh = rd32le(raw + 24);
-		width = rd32le(raw + 28);
-		if (width != 8 || f->gh == 0 || f->gh > 64 ||
-		    f->nglyphs == 0 || f->nglyphs > 512 ||
-		    f->charsize == 0) {
-			free(raw);
-			return -1;
-		}
-		bpr = (width + 7) / 8;
-		if (f->charsize < bpr * f->gh) {
-			free(raw);
-			return -1;
-		}
-		if (headersize + (size_t)f->nglyphs * f->charsize >
-		    raw_len) {
-			free(raw);
-			return -1;
-		}
-		f->glyphs = malloc((size_t)f->nglyphs * f->charsize);
-		if (f->glyphs == NULL) {
-			free(raw);
-			return -1;
-		}
-		memcpy(f->glyphs, raw + headersize,
-		       (size_t)f->nglyphs * f->charsize);
-		if ((flags & 1) != 0) {
-			have_table = true;
-			table = raw + headersize +
-				(size_t)f->nglyphs * f->charsize;
-			table_len = raw_len - (size_t)(table - raw);
-		}
-	} else if (raw_len >= 4 && raw[0] == 0x36 && raw[1] == 0x04) {
-		uint32_t mode = raw[2];
-
-		f->nglyphs = (mode & 1) != 0 ? 512 : 256;
-		f->charsize = raw[3];
-		f->gh = f->charsize;
-		if (f->charsize == 0 || f->charsize > 64 ||
-		    4 + (size_t)f->nglyphs * f->charsize > raw_len) {
-			free(raw);
-			return -1;
-		}
-		f->glyphs = malloc((size_t)f->nglyphs * f->charsize);
-		if (f->glyphs == NULL) {
-			free(raw);
-			return -1;
-		}
-		memcpy(f->glyphs, raw + 4,
-		       (size_t)f->nglyphs * f->charsize);
-	} else {
-		free(raw);
-		return -1;
-	}
-
-	if (have_table) {
-		uint32_t glyph = 0;
-		size_t i = 0;
-
-		while (i < table_len && glyph < f->nglyphs) {
-			if (table[i] == 0xFF) {
-				glyph++;
-				i++;
-				continue;
-			}
-			uint32_t cp = 0;
-			size_t n = utf8_decode(table + i, table_len - i,
-					       &cp);
-
-			if (n == 0) {
-				i++;
-				continue;
-			}
-			for (size_t b = 0; b < 6; b++) {
-				if (cp == box_cps[b] && f->box[b] < 0)
-					f->box[b] = (int)glyph;
-			}
-			i += n;
-		}
-	}
-
-	free(raw);
-	f->ascii_box = f->box[0] < 0;
-	return 0;
-}
 
 /* Blit one glyph (8x16) at pixel position (x, y). color: 0 white, 1 red. */
 static void x11_blit(x11_ctx_t *ctx, uint32_t glyph, int x, int y, int color)
@@ -784,74 +404,6 @@ static void x11_draw(x11_ctx_t *ctx, int width, int height,
  * Known directories cover Arch/Fedora/Gentoo (/usr/share/kbd/...) and
  * Debian/Ubuntu (/usr/share/consolefonts from console-setup).
  */
-static int font_in_dirs(char *buf, size_t len, const char *name)
-{
-	static const char *const dirs[] = {
-		"/usr/share/kbd/consolefonts",
-		"/usr/share/consolefonts",
-		"/usr/lib/kbd/consolefonts",
-		NULL,
-	};
-	static const char *const exts[] = {
-		".psfu.gz",
-		".psf.gz",
-		".gz",
-		NULL,
-	};
-
-	for (size_t d = 0; dirs[d] != NULL; d++) {
-		for (size_t e = 0; exts[e] != NULL; e++) {
-			int n = snprintf(buf, len, "%s/%s%s", dirs[d],
-					 name, exts[e]);
-
-			if (n > 0 && (size_t)n < len && access(buf, R_OK) == 0)
-				return 0;
-		}
-	}
-	return -1;
-}
-
-static int console_font_path(char *buf, size_t len)
-{
-	FILE *fp = fopen("/etc/vconsole.conf", "r");
-	char name[128] = "";
-
-	if (fp != NULL) {
-		char line[256];
-
-		while (fgets(line, sizeof(line), fp) != NULL) {
-			if (strncmp(line, "FONT=", 5) == 0) {
-				size_t n = 0;
-
-				for (size_t i = 5; line[i] != '\0' &&
-				     line[i] != '\n' && n + 1 <
-				     sizeof(name); i++) {
-					if (line[i] != '"' && line[i] != '\'')
-						name[n++] = line[i];
-				}
-				name[n] = '\0';
-				break;
-			}
-		}
-		fclose(fp);
-	}
-
-	if (name[0] != '\0' && font_in_dirs(buf, len, name) == 0)
-		return 0;
-
-	static const char *const fallbacks[] = {
-		"default8x16",
-		"latarcyrheb-sun16",
-		NULL,
-	};
-
-	for (size_t i = 0; fallbacks[i] != NULL; i++) {
-		if (font_in_dirs(buf, len, fallbacks[i]) == 0)
-			return 0;
-	}
-	return -1;
-}
-
 static int run_x11(Window parent)
 {
 	Display *dpy = XOpenDisplay(NULL);
@@ -978,32 +530,13 @@ static int run_x11(Window parent)
 			char buf[32];
 			int n = XLookupString(&ev.xkey, buf, sizeof(buf), NULL,
 					      NULL);
+			uint32_t ch = n == 1 && buf[0] >= 32 && buf[0] < 127 ?
+				      (uint32_t)buf[0] : 0;
 
-			if (sym == XK_Return || sym == XK_KP_Enter) {
-				if (authenticate(&st)) {
-					locked = false;
-					status = EXIT_SUCCESS;
-				} else {
-					st.error = "authentication error";
-				}
-			} else if (sym == XK_BackSpace) {
-				if (st.password_len > 0) {
-					st.password[--st.password_len] = '\0';
-					st.error = NULL;
-				}
-			} else if (sym == XK_Escape) {
-				st.error = NULL;
-			} else if (sym == XK_F7) {
-				st.show_password = !st.show_password;
-			} else if (sym == XK_F1 || sym == XK_F2 ||
-				   sym == XK_F5 || sym == XK_F6) {
-				st.error = "disabled in saver";
-			} else if (n == 1 && buf[0] >= 32 && buf[0] < 127) {
-				if (st.password_len < MAX_PASSWORD) {
-					st.password[st.password_len++] = buf[0];
-					st.password[st.password_len] = '\0';
-					st.error = NULL;
-				}
+			/* X11 keysyms share numbering with LK_* values. */
+			if (locker_keypress(&st, (uint32_t)sym, ch)) {
+				locked = false;
+				status = EXIT_SUCCESS;
 			}
 			x11_draw(&ctx, width, height, &st);
 		}
@@ -1029,30 +562,111 @@ static int run_x11(Window parent)
 
 /* --- entry point --- */
 
+/*
+ * Render the lock screen to a binary PPM file without any display.
+ * Self-test for the software renderer shared with the Wayland backend.
+ */
+static int dump_ppm(const char *path, int width, int height)
+{
+	saver_state_t st;
+	psf_t font;
+	uint32_t *px;
+	FILE *fp;
+	char font_path[512];
+
+	if (g_consolefont != NULL) {
+		if (psf_load(&font, g_consolefont) != 0) {
+			fprintf(stderr, PROGRAM_NAME ": cannot load '%s'\n",
+				g_consolefont);
+			return EXIT_FAILURE;
+		}
+	} else if (console_font_path(font_path, sizeof(font_path)) == 0 &&
+		   psf_load(&font, font_path) == 0) {
+		/* exact console font ly uses */
+	} else if (psf_load(&font,
+			    "/usr/share/kbd/consolefonts/default8x16.psfu.gz") == 0) {
+		/* last resort */
+	} else {
+		fprintf(stderr, PROGRAM_NAME ": no console font found "
+			"(see --consolefont)\n");
+		return EXIT_FAILURE;
+	}
+
+	px = calloc((size_t)width * (size_t)height, sizeof(*px));
+	if (px == NULL) {
+		fprintf(stderr, PROGRAM_NAME ": out of memory\n");
+		psf_free(&font);
+		return EXIT_FAILURE;
+	}
+	state_init(&st);
+	sw_render(&st, &font, px, width, height);
+	state_release(&st);
+	psf_free(&font);
+
+	fp = fopen(path, "wb");
+	if (fp == NULL) {
+		fprintf(stderr, PROGRAM_NAME ": cannot open '%s'\n", path);
+		free(px);
+		return EXIT_FAILURE;
+	}
+	fprintf(fp, "P6\n%d %d\n255\n", width, height);
+	for (int i = 0; i < width * height; i++) {
+		uint32_t c = px[i];
+		uint8_t rgb[3] = { (uint8_t)(c >> 16), (uint8_t)(c >> 8),
+				   (uint8_t)c };
+
+		if (fwrite(rgb, 1, 3, fp) != 3) {
+			fprintf(stderr, PROGRAM_NAME ": write failed\n");
+			fclose(fp);
+			free(px);
+			return EXIT_FAILURE;
+		}
+	}
+	fclose(fp);
+	free(px);
+	return EXIT_SUCCESS;
+}
+
+#ifdef HAVE_WAYLAND
+int run_wayland(void);
+#endif
+
 static void usage(const char *argv0)
 {
-	printf("Usage: %s [--tty | -root | -window-id ID] [options]\n"
+	printf("Usage: %s [--tty | -root | -window-id ID | --wayland] [options]\n"
 	       "  --tty             termbox2 fullscreen (testing, Ctrl-C exits)\n"
 	       "  -root             X11 fullscreen standalone lock\n"
 	       "  -window-id W      X11 preview into window W\n"
+#ifdef HAVE_WAYLAND
+	       "  --wayland         Wayland fullscreen lock (ext-session-lock)\n"
+#endif
 	       "  --consolefont P   console .psf(.gz) to blit "
 	       "(default: distro console font)\n"
 	       "  --session NAME    session label shown in the box "
-	       "(default: xfce)\n",
+	       "(default: xfce)\n"
+	       "  --dump-ppm F [WxH] render the lock screen to a PPM file\n"
+	       "                    and exit (self-test, no display needed)\n",
 	       argv0);
 }
+
 
 int main(int argc, char *argv[])
 {
 	bool use_tty = false;
 	bool use_root = false;
+	bool use_wayland = false;
+	bool backend_forced = false;
 	unsigned long wid = 0;
+	const char *dump_path = NULL;
+	int dump_w = 640, dump_h = 400;
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--tty") == 0) {
 			use_tty = true;
+			backend_forced = true;
 		} else if (strcmp(argv[i], "-root") == 0) {
 			use_root = true;
+			backend_forced = true;
 		} else if (strcmp(argv[i], "-window-id") == 0 && i + 1 < argc) {
 			char *end = NULL;
 
@@ -1062,6 +676,10 @@ int main(int argc, char *argv[])
 					PROGRAM_NAME ": invalid window id\n");
 				return EXIT_FAILURE;
 			}
+			backend_forced = true;
+		} else if (strcmp(argv[i], "--wayland") == 0) {
+			use_wayland = true;
+			backend_forced = true;
 		} else if (strcmp(argv[i], "--help") == 0 ||
 			   strcmp(argv[i], "-h") == 0) {
 			usage(argv[0]);
@@ -1079,6 +697,20 @@ int main(int argc, char *argv[])
 			g_consolefont = argv[++i];
 		} else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
 			g_session = argv[++i];
+		} else if (strcmp(argv[i], "--dump-ppm") == 0 && i + 1 < argc) {
+			dump_path = argv[++i];
+			if (i + 1 < argc && strchr(argv[i + 1], 'x') != NULL) {
+				if (sscanf(argv[++i], "%dx%d", &dump_w,
+					   &dump_h) != 2 || dump_w <= 0 ||
+				    dump_h <= 0 || dump_w > 4096 ||
+				    dump_h > 4096) {
+					fprintf(stderr,
+						PROGRAM_NAME
+						": invalid WxH '%s'\n",
+						argv[i]);
+					return EXIT_FAILURE;
+				}
+			}
 		} else {
 			fprintf(stderr, PROGRAM_NAME ": unknown option '%s'\n",
 				argv[i]);
@@ -1087,12 +719,36 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	if (dump_path != NULL)
+		return dump_ppm(dump_path, dump_w, dump_h);
+
+#ifdef HAVE_WAYLAND
+	if (use_wayland)
+		return run_wayland();
+#else
+	if (use_wayland) {
+		fprintf(stderr,
+			PROGRAM_NAME
+			": built without Wayland support\n");
+		return EXIT_FAILURE;
+	}
+#endif
 	if (use_tty)
 		return run_tty();
 	if (wid != 0)
 		return run_x11((Window)wid);
 	if (use_root)
 		return run_x11(0);
+	if (!backend_forced && getenv("WAYLAND_DISPLAY") != NULL) {
+#ifdef HAVE_WAYLAND
+		return run_wayland();
+#else
+		fprintf(stderr,
+			PROGRAM_NAME
+			": Wayland session but built without Wayland support\n");
+		return EXIT_FAILURE;
+#endif
+	}
 	if (isatty(STDOUT_FILENO))
 		return run_tty();
 	return run_x11(0);
