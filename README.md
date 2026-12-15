@@ -8,14 +8,24 @@ A very small TUI screen locker/saver that looks like the
 > the stark centered-box aesthetic. Thanks to the ly authors for the design.
 
 ```
-        ┌──────────────────────────────────────┐
-        │  login: chand                        │
-        │  password: ****                       │
-        │  session: xfce                       │
-        │  authentication error                │
-        │  F1 shutdown  F2 reboot  F7 show     │
-        └──────────────────────────────────────┘
+F1 shutdown F2 reboot F6 increase brightness F5 decrease brightness F7 toggle password
+                ┌───────────────────────────────────────────────┐
+                │arch                                           │
+                │x11      xfce                                  │
+                │login    chand                                 │
+                │password ****                                  │
+                │                                               │
+                │                                               │
+                │                                               │
+                └───────────────────────────────────────────────┘
+ly-screensaver 0.3.0
 ```
+
+Pixel-for-pixel the ly greeter with stock `/etc/ly/config.ini`:
+47x9 inner box (49x11 with borders), same rows, same corner hints,
+same version line position. The X11 backend blits glyphs straight from
+your console font (`/etc/vconsole.conf` `FONT`, here `default8x16`),
+so letterforms and 8x16 metrics are identical to the TTY greeter.
 
 ## Features
 
@@ -25,18 +35,24 @@ A very small TUI screen locker/saver that looks like the
 - Two backends sharing one layout:
   - `--tty`: termbox2 fullscreen for TTY development.
   - `-root` / `-window-id`: minimal X11 for `xfce4-screensaver`
-    (xscreensaver-compatible flags, `fixed` font, no GTK dependency).
+    (xscreensaver-compatible flags, real console-font blits,
+    no GTK/Xft dependency).
 - Real locking via PAM (`xfce4-screensaver`, fallback `login`).
   Success exits 0; nothing else dismisses the locker.
-- Safe defaults: `F1`/`F2` report `disabled in saver`,
+- Safe defaults: `F1`/`F2`/`F5`/`F6` report `disabled in saver`,
   `F7` toggles password visibility, `Esc` clears the message,
   passwords are `mlock()`ed and wiped, `SIGTERM`/`SIGINT` handled.
+- One deliberate difference: the bottom-left line reads
+  `ly-screensaver <version>` instead of `Ly version <version>`.
+  Everything else (positions, labels, hints, colors, glyphs) matches.
 
 ## Requirements
 
 - C11 compiler (`cc`/`gcc`), `make`
-- `libX11` headers, `libpam` headers
+- `libX11` headers, `libpam` headers, `zlib` (reads `.psf.gz`)
 - `termbox2.h` is vendored under `vendor/` (MIT, see header)
+- A Linux console font, e.g.
+  `/usr/share/kbd/consolefonts/default8x16.psfu.gz` (package `kbd`)
 
 ## Build
 
@@ -50,15 +66,13 @@ Strict build (what CI should run):
 
 ```sh
 cc -std=c11 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L \
-  $(pkg-config --cflags xft) \
-  -o ly-screensaver src/main.c -lX11 -lpam $(pkg-config --libs xft)
+  -o ly-screensaver src/main.c -lX11 -lpam -lz
 ```
 
-Bigger/smaller text (X11 only; TTY size follows the terminal font):
+Use a different console font (default follows `/etc/vconsole.conf`):
 
 ```sh
-ly-screensaver -root --font-size 26
-ly-screensaver -root --font monospace --font-size 18
+ly-screensaver -root --consolefont /usr/share/kbd/consolefonts/ter-116n.psf.gz
 ```
 
 ## Install
@@ -89,16 +103,19 @@ xfce4-screensaver-command -q   # query state
 
 ## Configuration mapping
 
-| ly (`/etc/ly/config.ini`) | ly-screensaver           |
-| ------------------------- | ------------------------ |
-| `input_len = 34`          | `INPUT_LEN 34`           |
-| `margin_box_h/v = 2 / 1`  | `MARGIN_H/V`             |
-| `fg/border = white`       | X11 white / termbox WHITE|
-| `bg = transparent`        | black                    |
-| `asterisk = *`            | `*` mask                 |
-| `animation/clock/bigclock`| none (not implemented)   |
-| `clear_password = false`  | password kept on failure |
-| `show_password_key = F7`  | toggles mask             |
+| ly (`/etc/ly/config.ini`) | ly-screensaver                    |
+| ------------------------- | --------------------------------- |
+| `input_len = 34`          | `INPUT_LEN 34`, 47x9 inner box    |
+| `margin_box_h/v = 2 / 1`  | `MARGIN_H/V`, 49x11 with borders  |
+| `fg/border = white`       | console white on black            |
+| `bg = transparent`        | black                             |
+| `asterisk = *`            | `*` mask                          |
+| `animation/clock/bigclock`| none (matches your config)        |
+| `clear_password = false`  | password kept on failure          |
+| `show_password_key = F7`  | toggles mask                      |
+| `hide_key_hints = false`  | corner hints line, top-left       |
+| `hide_version_string=false`| version line, bottom-left        |
+| `FONT=default8x16`        | same `.psfu.gz` blitted verbatim  |
 
 ## Security notes
 

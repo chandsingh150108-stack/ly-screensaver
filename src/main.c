@@ -39,9 +39,8 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
-#include <X11/Xft/Xft.h>
 #include <X11/keysym.h>
-#include <fontconfig/fontconfig.h>
+#include <zlib.h>
 
 #include <pwd.h>
 #include <security/pam_appl.h>
@@ -54,31 +53,47 @@
 #include <unistd.h>
 
 #define PROGRAM_NAME "ly-screensaver"
-#define PROGRAM_VERSION "0.2.0"
-#define DEFAULT_FONT "monospace"
-#define DEFAULT_FONT_SIZE 22.0
+#define PROGRAM_VERSION "0.3.0"
 
-/* Visuals mirror ly's defaults in /etc/ly/config.ini. */
+/*
+ * Geometry mirrors ly exactly (see ly src/main.zig + ly-ui Box.zig):
+ *   inner width  = 2*margin_h + input_len + 1 + labels_max_length = 47
+ *   inner height = 7 + 2*margin_v = 9
+ * Borders are drawn one cell outside the inner box, so on screen the
+ * whole thing spans 49x11 cells. Content rows live at inner origin +
+ * (margin_h, margin_v); each row is labels_max_length + 1 + input_len
+ * = 43 cells. With the stock en labels ("password" is longest at 8):
+ *   row 0: hostname (info line; red error text on failure)
+ *   row 1: "x11      <session>"
+ *   row 2: "login    <user>"
+ *   row 3: "password <****>" + hardware cursor
+ *   rows 4-6: blank
+ */
 #define INPUT_LEN 34
 #define MARGIN_H 2
 #define MARGIN_V 1
-#define BOX_W (INPUT_LEN + (MARGIN_H * 2) + 2)
-#define BOX_H 9
+#define LABELS_MAX 8
+#define CONTENT_W (LABELS_MAX + 1 + INPUT_LEN) /* 43 */
+#define INNER_W (CONTENT_W + (MARGIN_H * 2))   /* 47 */
+#define INNER_H (7 + (MARGIN_V * 2))           /* 9 */
 #define MAX_PASSWORD 256
 #define MAX_LOGIN 64
+#define MAX_HOST 256
+
+/* Blitted console glyphs are always 8x16 cells, exactly like ly. */
 
 typedef struct {
 	char login[MAX_LOGIN];
 	char password[MAX_PASSWORD + 1];
 	size_t password_len;
 	bool show_password;
+	char hostname[MAX_HOST];
 	const char *session;
 	const char *error;
 } saver_state_t;
 
 static volatile sig_atomic_t g_terminate = 0;
-static double g_font_size = DEFAULT_FONT_SIZE;
-static const char *g_font_name = DEFAULT_FONT;
+static const char *g_consolefont = NULL;
 
 static void on_signal(int sig)
 {
@@ -95,16 +110,18 @@ static void password_wipe(saver_state_t *st)
 	st->password_len = 0;
 }
 
-/* Left-align "label+value", pad/truncate to INPUT_LEN. buf must fit INPUT_LEN+1. */
-static void format_field(char *buf, const char *label, const char *value)
+static void format_row(char *buf, const char *label, const char *value)
 {
 	size_t n = 0;
 
-	while (*label != '\0' && n < INPUT_LEN)
-		buf[n++] = *label++;
-	while (*value != '\0' && n < INPUT_LEN)
-		buf[n++] = *value++;
-	while (n < INPUT_LEN)
+	for (size_t i = 0; label[i] != '\0' && n < LABELS_MAX; i++)
+		buf[n++] = label[i];
+	while (n < LABELS_MAX)
+		buf[n++] = ' ';
+	buf[n++] = ' ';
+	for (size_t i = 0; i < INPUT_LEN && value[i] != '\0'; i++)
+		buf[n++] = value[i];
+	while (n < CONTENT_W)
 		buf[n++] = ' ';
 	buf[n] = '\0';
 }
@@ -119,6 +136,9 @@ static void state_init(saver_state_t *st)
 		snprintf(st->login, sizeof(st->login), "%s", pw->pw_name);
 	else
 		snprintf(st->login, sizeof(st->login), "%s", "user");
+	if (gethostname(st->hostname, sizeof(st->hostname)) != 0)
+		snprintf(st->hostname, sizeof(st->hostname), "%s", "localhost");
+	st->hostname[sizeof(st->hostname) - 1] = '\0';
 	st->session = "xfce";
 	st->error = NULL;
 	/* Best effort: keep the secret out of swap. */
@@ -193,81 +213,119 @@ static bool authenticate(saver_state_t *st)
 	return pam_try_service("login", st) == PAM_SUCCESS;
 }
 
+/* Copy text padded/truncated to width cells. */
+static void pad_copy(char *buf, size_t width, const char *text)
+{
+	size_t n = 0;
+
+	while (n < width && text[n] != '\0') {
+		buf[n] = text[n];
+		n++;
+	}
+	while (n < width)
+		buf[n++] = ' ';
+	buf[n] = '\0';
+}
+
 /* --- termbox2 (TTY) backend --- */
 
+static void tty_draw_text(int x, int y, const char *text, size_t len,
+			  uint32_t fg, uint32_t bg)
+{
+	for (size_t i = 0; i < len; i++)
+		tb_set_cell(x + (int)i, y, (uint32_t)text[i], fg, bg);
+}
+
+/* Exact ly layout: corner hints, centered inner 47x9 box with outer
+ * borders (49x11 span), version line bottom-left. */
 static void tty_draw_box(const saver_state_t *st, int width, int height)
 {
-	char line[INPUT_LEN + 1];
+	char line[CONTENT_W + 1];
 	char masked[MAX_PASSWORD + 1];
 	const uint32_t fg = TB_WHITE;
 	const uint32_t bg = TB_BLACK;
 	const uint32_t err_fg = (uint32_t)(TB_RED | TB_BOLD);
-	int x0 = (width - BOX_W) / 2;
-	int y0 = (height - BOX_H) / 2;
+	/* ly centers the inner box; borders extend one cell beyond it. */
+	int bx = (width - INNER_W) / 2;
+	int by = (height - INNER_H) / 2;
 	int row;
 	int col;
 
 	tb_clear();
-	if (x0 < 0)
-		x0 = 0;
-	if (y0 < 0)
-		y0 = 0;
+	if (bx < 1)
+		bx = 1;
+	if (by < 1)
+		by = 1;
 
-	for (int x = 0; x < BOX_W; x++) {
-		tb_set_cell(x0 + x, y0, 0x2500, fg, bg);
-		tb_set_cell(x0 + x, y0 + BOX_H - 1, 0x2500, fg, bg);
+	for (int x = 0; x < INNER_W; x++) {
+		tb_set_cell(bx + x, by - 1, 0x2500, fg, bg);
+		tb_set_cell(bx + x, by + INNER_H, 0x2500, fg, bg);
 	}
-	for (int y = 0; y < BOX_H; y++) {
-		tb_set_cell(x0, y0 + y, 0x2502, fg, bg);
-		tb_set_cell(x0 + BOX_W - 1, y0 + y, 0x2502, fg, bg);
+	for (int y = 0; y < INNER_H; y++) {
+		tb_set_cell(bx - 1, by + y, 0x2502, fg, bg);
+		tb_set_cell(bx + INNER_W, by + y, 0x2502, fg, bg);
 	}
-	tb_set_cell(x0, y0, 0x250C, fg, bg);
-	tb_set_cell(x0 + BOX_W - 1, y0, 0x2510, fg, bg);
-	tb_set_cell(x0, y0 + BOX_H - 1, 0x2514, fg, bg);
-	tb_set_cell(x0 + BOX_W - 1, y0 + BOX_H - 1, 0x2518, fg, bg);
+	tb_set_cell(bx - 1, by - 1, 0x250C, fg, bg);
+	tb_set_cell(bx + INNER_W, by - 1, 0x2510, fg, bg);
+	tb_set_cell(bx - 1, by + INNER_H, 0x2514, fg, bg);
+	tb_set_cell(bx + INNER_W, by + INNER_H, 0x2518, fg, bg);
 
-	row = y0 + 1 + MARGIN_V;
-	col = x0 + 1 + MARGIN_H;
+	row = by + MARGIN_V;
+	col = bx + MARGIN_H;
 
-	format_field(line, "login: ", st->login);
-	for (int i = 0; i < INPUT_LEN; i++)
-		tb_set_cell(col + i, row, (uint32_t)line[i], fg, bg);
+	/* Row 0: info line (hostname). ly shows the error here in red. */
+	if (st->error != NULL) {
+		pad_copy(line, CONTENT_W, st->error);
+		tty_draw_text(col, row, line, CONTENT_W, err_fg, bg);
+	} else {
+		pad_copy(line, CONTENT_W, st->hostname);
+		tty_draw_text(col, row, line, CONTENT_W, fg, bg);
+	}
 	row++;
 
+	/* Row 1: session specifier + value ("x11      <session>"). */
+	format_row(line, "x11", st->session);
+	tty_draw_text(col, row, line, CONTENT_W, fg, bg);
+	row++;
+
+	/* Row 2: login ("login    <user>"). */
+	format_row(line, "login", st->login);
+	tty_draw_text(col, row, line, CONTENT_W, fg, bg);
+	row++;
+
+	/* Row 3: password with asterisk mask + hardware cursor. */
 	if (st->show_password) {
-		format_field(line, "password: ", st->password);
+		format_row(line, "password", st->password);
+		tty_draw_text(col, row, line, CONTENT_W, fg, bg);
 	} else {
 		for (size_t i = 0; i < st->password_len; i++)
 			masked[i] = '*';
 		masked[st->password_len] = '\0';
-		format_field(line, "password: ", masked);
+		format_row(line, "password", masked);
+		tty_draw_text(col, row, line, CONTENT_W, fg, bg);
 	}
-	for (int i = 0; i < INPUT_LEN; i++)
-		tb_set_cell(col + i, row, (uint32_t)line[i], fg, bg);
 	{
-		int cx = col + (int)strlen("password: ") + (int)st->password_len;
+		int cx = col + LABELS_MAX + 1 + (int)st->password_len;
 
-		if (cx < col + INPUT_LEN)
+		if (cx < col + CONTENT_W)
 			tb_set_cursor(cx, row);
 	}
-	row++;
+	/* Rows 4-6 stay blank, exactly like ly. */
 
-	format_field(line, "session: ", st->session);
-	for (int i = 0; i < INPUT_LEN; i++)
-		tb_set_cell(col + i, row, (uint32_t)line[i], fg, bg);
-	row++;
+	/* Corners: top-left key hints, bottom-left version. */
+	tty_draw_text(0, 0,
+		      "F1 shutdown F2 reboot F6 increase brightness "
+		      "F5 decrease brightness F7 toggle password",
+		      strlen("F1 shutdown F2 reboot F6 increase brightness "
+			     "F5 decrease brightness F7 toggle password"),
+		      fg, bg);
+	{
+		char ver[64];
 
-	format_field(line, "", st->error != NULL ? st->error : "");
-	for (int i = 0; i < INPUT_LEN; i++) {
-		uint32_t color = st->error != NULL ? err_fg : fg;
-
-		tb_set_cell(col + i, row, (uint32_t)line[i], color, bg);
+		snprintf(ver, sizeof(ver), "%s %s", PROGRAM_NAME,
+			 PROGRAM_VERSION);
+		tty_draw_text(0, height - 1, ver, strlen(ver), fg, bg);
 	}
-	row++;
-
-	format_field(line, "", "F1 shutdown  F2 reboot  F7 show");
-	for (int i = 0; i < INPUT_LEN; i++)
-		tb_set_cell(col + i, row, (uint32_t)line[i], fg, bg);
 
 	tb_present();
 }
@@ -307,7 +365,8 @@ static int run_tty(void)
 			st.error = NULL;
 		} else if (ev.key == TB_KEY_F7) {
 			st.show_password = !st.show_password;
-		} else if (ev.key == TB_KEY_F1 || ev.key == TB_KEY_F2) {
+		} else if (ev.key == TB_KEY_F1 || ev.key == TB_KEY_F2 ||
+			   ev.key == TB_KEY_F5 || ev.key == TB_KEY_F6) {
 			st.error = "disabled in saver";
 		} else if (ev.ch >= 32 && ev.ch < 127) {
 			if (st.password_len < MAX_PASSWORD) {
@@ -325,110 +384,442 @@ static int run_tty(void)
 
 /* --- X11 backend (-root / -window-id) --- */
 
+/* Linux console (PSF) bitmap font, blitted verbatim. This is the same
+ * file the kernel console (and ly) uses, so glyphs match pixel for
+ * pixel. Only width-8 fonts are used for drawing; anything else is
+ * refused. Glyphs beyond the table fall back to '?' (ly shows blanks
+ * for missing cells; '?' keeps ASCII test output readable). */
+typedef struct {
+	uint8_t *glyphs;    /* nglyphs * charsize bytes */
+	uint32_t nglyphs;
+	uint32_t charsize;  /* bytes per glyph */
+	uint32_t gh;        /* glyph height in pixels (16) */
+	int box[6];         /* glyph indices for U+2500,2502,250C,2510,2514,2518 */
+	bool ascii_box;     /* no unicode box in font: use +-| like ly */
+} psf_t;
+
+/* Box glyph order: H V UL UR LL LR. */
+static const uint32_t box_cps[6] = {
+	0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518
+};
+
 typedef struct {
 	Display *dpy;
 	int screen;
 	Window win;
 	GC gc;
-	XftDraw *draw;
-	XftFont *font;
-	XftColor white;
-	XftColor red;
-	int cell_w;
-	int cell_h;
+	psf_t font;
+	Pixmap cache[512][2];
+	bool have_cache[512][2];
+	unsigned long white;
+	unsigned long red;
+	int depth;
 } x11_ctx_t;
 
-static void x11_draw_row(x11_ctx_t *ctx, int x0, int y0, int index,
+static uint32_t rd32le(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Decode one UTF-8 codepoint. Returns bytes consumed, 0 on error. */
+static size_t utf8_decode(const uint8_t *p, size_t left, uint32_t *cp)
+{
+	if (left == 0)
+		return 0;
+	if (p[0] < 0x80) {
+		*cp = p[0];
+		return 1;
+	}
+	if ((p[0] & 0xE0) == 0xC0 && left >= 2 &&
+	    (p[1] & 0xC0) == 0x80) {
+		*cp = ((uint32_t)(p[0] & 0x1F) << 6) |
+		      (uint32_t)(p[1] & 0x3F);
+		return 2;
+	}
+	if ((p[0] & 0xF0) == 0xE0 && left >= 3 &&
+	    (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+		*cp = ((uint32_t)(p[0] & 0x0F) << 12) |
+		      ((uint32_t)(p[1] & 0x3F) << 6) |
+		      (uint32_t)(p[2] & 0x3F);
+		return 3;
+	}
+	if ((p[0] & 0xF8) == 0xF0 && left >= 4 &&
+	    (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
+	    (p[3] & 0xC0) == 0x80) {
+		*cp = ((uint32_t)(p[0] & 0x07) << 18) |
+		      ((uint32_t)(p[1] & 0x3F) << 12) |
+		      ((uint32_t)(p[2] & 0x3F) << 6) |
+		      (uint32_t)(p[3] & 0x3F);
+		return 4;
+	}
+	return 0;
+}
+
+static void psf_free(psf_t *f)
+{
+	free(f->glyphs);
+	memset(f, 0, sizeof(*f));
+	for (size_t i = 0; i < 6; i++)
+		f->box[i] = -1;
+}
+
+/*
+ * Load a Linux console font (.psf/.psfu, plain or gzipped). PSF2 with a
+ * unicode table gives the real ┌─┐│└┘ glyphs; anything without a table
+ * uses ly's ASCII (+-|) fallback.
+ */
+static int psf_load(psf_t *f, const char *path)
+{
+	uint8_t *raw = NULL;
+	size_t raw_len = 0, raw_cap = 0;
+	gzFile gz;
+	bool have_table = false;
+	const uint8_t *table = NULL;
+	size_t table_len = 0;
+
+	memset(f, 0, sizeof(*f));
+	for (size_t i = 0; i < 6; i++)
+		f->box[i] = -1;
+
+	gz = gzopen(path, "rb");
+	if (gz == NULL)
+		return -1;
+	for (;;) {
+		if (raw_len == raw_cap) {
+			size_t ncap = raw_cap != 0 ? raw_cap * 2 : 65536;
+			uint8_t *nraw = realloc(raw, ncap);
+
+			if (nraw == NULL) {
+				free(raw);
+				gzclose(gz);
+				return -1;
+			}
+			raw = nraw;
+			raw_cap = ncap;
+		}
+		int n = gzread(gz, raw + raw_len,
+			       (unsigned int)(raw_cap - raw_len));
+
+		if (n < 0) {
+			free(raw);
+			gzclose(gz);
+			return -1;
+		}
+		if (n == 0)
+			break;
+		raw_len += (size_t)n;
+	}
+	gzclose(gz);
+
+	if (raw_len >= 32 && raw[0] == 0x72 && raw[1] == 0xB5 &&
+	    raw[2] == 0x4A && raw[3] == 0x86) {
+		uint32_t headersize = rd32le(raw + 8);
+		uint32_t flags = rd32le(raw + 12);
+		uint32_t width, bpr;
+
+		f->nglyphs = rd32le(raw + 16);
+		f->charsize = rd32le(raw + 20);
+		f->gh = rd32le(raw + 24);
+		width = rd32le(raw + 28);
+		if (width != 8 || f->gh == 0 || f->gh > 64 ||
+		    f->nglyphs == 0 || f->nglyphs > 512 ||
+		    f->charsize == 0) {
+			free(raw);
+			return -1;
+		}
+		bpr = (width + 7) / 8;
+		if (f->charsize < bpr * f->gh) {
+			free(raw);
+			return -1;
+		}
+		if (headersize + (size_t)f->nglyphs * f->charsize >
+		    raw_len) {
+			free(raw);
+			return -1;
+		}
+		f->glyphs = malloc((size_t)f->nglyphs * f->charsize);
+		if (f->glyphs == NULL) {
+			free(raw);
+			return -1;
+		}
+		memcpy(f->glyphs, raw + headersize,
+		       (size_t)f->nglyphs * f->charsize);
+		if ((flags & 1) != 0) {
+			have_table = true;
+			table = raw + headersize +
+				(size_t)f->nglyphs * f->charsize;
+			table_len = raw_len - (size_t)(table - raw);
+		}
+	} else if (raw_len >= 4 && raw[0] == 0x36 && raw[1] == 0x04) {
+		uint32_t mode = raw[2];
+
+		f->nglyphs = (mode & 1) != 0 ? 512 : 256;
+		f->charsize = raw[3];
+		f->gh = f->charsize;
+		if (f->charsize == 0 || f->charsize > 64 ||
+		    4 + (size_t)f->nglyphs * f->charsize > raw_len) {
+			free(raw);
+			return -1;
+		}
+		f->glyphs = malloc((size_t)f->nglyphs * f->charsize);
+		if (f->glyphs == NULL) {
+			free(raw);
+			return -1;
+		}
+		memcpy(f->glyphs, raw + 4,
+		       (size_t)f->nglyphs * f->charsize);
+	} else {
+		free(raw);
+		return -1;
+	}
+
+	if (have_table) {
+		uint32_t glyph = 0;
+		size_t i = 0;
+
+		while (i < table_len && glyph < f->nglyphs) {
+			if (table[i] == 0xFF) {
+				glyph++;
+				i++;
+				continue;
+			}
+			uint32_t cp = 0;
+			size_t n = utf8_decode(table + i, table_len - i,
+					       &cp);
+
+			if (n == 0) {
+				i++;
+				continue;
+			}
+			for (size_t b = 0; b < 6; b++) {
+				if (cp == box_cps[b] && f->box[b] < 0)
+					f->box[b] = (int)glyph;
+			}
+			i += n;
+		}
+	}
+
+	free(raw);
+	f->ascii_box = f->box[0] < 0;
+	return 0;
+}
+
+/* Blit one glyph (8x16) at pixel position (x, y). color: 0 white, 1 red. */
+static void x11_blit(x11_ctx_t *ctx, uint32_t glyph, int x, int y, int color)
+{
+	if (glyph >= ctx->font.nglyphs || glyph >= 512)
+		glyph = '?'; /* ASCII fallback, always present */
+
+	if (!ctx->have_cache[glyph][color]) {
+		Pixmap px = XCreatePixmap(ctx->dpy, ctx->win, 8, 16,
+					  (unsigned int)ctx->depth);
+		const uint8_t *g = ctx->font.glyphs +
+				   (size_t)glyph * ctx->font.charsize;
+
+		XSetForeground(ctx->dpy, ctx->gc,
+			       BlackPixel(ctx->dpy, ctx->screen));
+		XFillRectangle(ctx->dpy, px, ctx->gc, 0, 0, 8, 16);
+		XSetForeground(ctx->dpy, ctx->gc,
+			       color != 0 ? ctx->red : ctx->white);
+		for (uint32_t row = 0; row < 16; row++) {
+			uint8_t bits = g[row];
+
+			for (uint32_t col = 0; col < 8; col++) {
+				if ((bits & (uint8_t)(0x80 >> col)) != 0)
+					XDrawPoint(ctx->dpy, px, ctx->gc,
+						   (int)col, (int)row);
+			}
+		}
+		ctx->cache[glyph][color] = px;
+		ctx->have_cache[glyph][color] = true;
+	}
+	XCopyArea(ctx->dpy, ctx->cache[glyph][color], ctx->win, ctx->gc,
+		  0, 0, 8, 16, x, y);
+}
+
+static void x11_text(x11_ctx_t *ctx, const char *text, size_t len, int x,
+		     int y, int color)
+{
+	for (size_t i = 0; i < len; i++) {
+		uint8_t c = (uint8_t)text[i];
+		uint32_t glyph = c < 32 || c > 126 ? (uint32_t)'?' : c;
+
+		x11_blit(ctx, glyph, x + (int)i * 8, y, color);
+	}
+}
+
+static void x11_box_cell(x11_ctx_t *ctx, int kind, int x, int y)
+{
+	/* kind: 0 H, 1 V, 2 UL, 3 UR, 4 LL, 5 LR */
+	static const char ascii[6] = { '-', '|', '+', '+', '+', '+' };
+
+	if (ctx->font.ascii_box)
+		x11_text(ctx, &ascii[kind], 1, x, y, 0);
+	else
+		x11_blit(ctx, (uint32_t)ctx->font.box[kind], x, y, 0);
+}
+
+static void x11_draw_row(x11_ctx_t *ctx, int bx, int by, int index,
 			 const char *text, bool is_error)
 {
-	char row[BOX_W + 1];
-	int baseline = y0 + (index + 1) * ctx->cell_h -
-		       (int)ctx->font->descent;
-	const FcChar8 *str;
-	XftColor *color = is_error ? &ctx->red : &ctx->white;
+	int y = by + index * 16;
+	int color = is_error ? 1 : 0;
 
-	row[0] = '|';
-	row[1] = ' ';
-	row[2] = ' ';
-	memcpy(row + 3, text, INPUT_LEN);
-	row[3 + INPUT_LEN] = ' ';
-	row[3 + INPUT_LEN + 1] = ' ';
-	row[3 + INPUT_LEN + 2] = '|';
-	row[BOX_W] = '\0';
+	for (size_t i = 0; i < CONTENT_W; i++) {
+		uint8_t c = (uint8_t)text[i];
+		uint32_t glyph = c < 32 || c > 126 ? (uint32_t)'?' : c;
 
-	str = (const FcChar8 *)row;
-	XftDrawStringUtf8(ctx->draw, color, ctx->font, x0, baseline, str,
-			  BOX_W);
+		x11_blit(ctx, glyph, bx + (int)i * 8, y, color);
+	}
 }
 
 static void x11_draw(x11_ctx_t *ctx, int width, int height,
 		     const saver_state_t *st)
 {
-	char line[INPUT_LEN + 1];
+	char line[CONTENT_W + 1];
 	char masked[MAX_PASSWORD + 1];
-	int box_w = BOX_W * ctx->cell_w;
-	int box_h = BOX_H * ctx->cell_h;
-	int x0 = (width - box_w) / 2;
-	int y0 = (height - box_h) / 2;
+	char ver[64];
+	int cols = width / 8;
+	int rows = height / 16;
+	/* ly centers the inner box; borders extend one cell beyond it. */
+	int bx = (width - INNER_W * 8) / 2;
+	int by = (height - INNER_H * 16) / 2;
 	int r;
+	static const char hints[] =
+		"F1 shutdown F2 reboot F6 increase brightness "
+		"F5 decrease brightness F7 toggle password";
 
 	XSetForeground(ctx->dpy, ctx->gc,
 		       BlackPixel(ctx->dpy, ctx->screen));
 	XFillRectangle(ctx->dpy, ctx->win, ctx->gc, 0, 0,
 		       (unsigned int)width, (unsigned int)height);
-	XSetForeground(ctx->dpy, ctx->gc,
-		       WhitePixel(ctx->dpy, ctx->screen));
 
-	if (x0 < 0)
-		x0 = 0;
-	if (y0 < 0)
-		y0 = 0;
+	if (bx < 8)
+		bx = 8;
+	if (by < 16)
+		by = 16;
 
-	XSetLineAttributes(ctx->dpy, ctx->gc, 2, LineSolid, CapButt,
-			   JoinMiter);
-	XDrawRectangle(ctx->dpy, ctx->win, ctx->gc, x0, y0,
-		       (unsigned int)(box_w - 1),
-		       (unsigned int)(box_h - 1));
+	/* Top/bottom edges with corners. */
+	x11_box_cell(ctx, 2, bx - 8, by - 16);
+	for (int x = 0; x < INNER_W; x++)
+		x11_box_cell(ctx, 0, bx + x * 8, by - 16);
+	x11_box_cell(ctx, 3, bx + INNER_W * 8, by - 16);
+	for (int y = 0; y < INNER_H; y++) {
+		x11_box_cell(ctx, 1, bx - 8, by + y * 16);
+		x11_box_cell(ctx, 1, bx + INNER_W * 8, by + y * 16);
+	}
+	x11_box_cell(ctx, 4, bx - 8, by + INNER_H * 16);
+	for (int x = 0; x < INNER_W; x++)
+		x11_box_cell(ctx, 0, bx + x * 8, by + INNER_H * 16);
+	x11_box_cell(ctx, 5, bx + INNER_W * 8, by + INNER_H * 16);
 
-	r = 1 + MARGIN_V;
+	/* Interior is already black; blank_box fill is a no-op. */
+	r = MARGIN_V;
 
-	format_field(line, "login: ", st->login);
-	x11_draw_row(ctx, x0, y0, r++, line, false);
+	/* Row 0: hostname, replaced by the red error on failure. */
+	if (st->error != NULL) {
+		pad_copy(line, CONTENT_W, st->error);
+		x11_draw_row(ctx, bx + MARGIN_H * 8, by, r++, line, true);
+	} else {
+		pad_copy(line, CONTENT_W, st->hostname);
+		x11_draw_row(ctx, bx + MARGIN_H * 8, by, r++, line, false);
+	}
 
+	/* Row 1: session ("x11      <session>"). */
+	format_row(line, "x11", st->session);
+	x11_draw_row(ctx, bx + MARGIN_H * 8, by, r++, line, false);
+
+	/* Row 2: login ("login    <user>"). */
+	format_row(line, "login", st->login);
+	x11_draw_row(ctx, bx + MARGIN_H * 8, by, r++, line, false);
+
+	/* Row 3: password with asterisk mask. Rows 4-6 stay blank. */
 	if (st->show_password) {
-		format_field(line, "password: ", st->password);
+		format_row(line, "password", st->password);
 	} else {
 		for (size_t i = 0; i < st->password_len; i++)
 			masked[i] = '*';
 		masked[st->password_len] = '\0';
-		format_field(line, "password: ", masked);
+		format_row(line, "password", masked);
 	}
-	x11_draw_row(ctx, x0, y0, r++, line, false);
+	x11_draw_row(ctx, bx + MARGIN_H * 8, by, r, line, false);
+	{
+		/* Hardware-cursor equivalent: solid block after input. */
+		int cx = bx + (MARGIN_H + LABELS_MAX + 1 +
+			       (int)st->password_len) * 8;
+		int cy = by + r * 16;
 
-	format_field(line, "session: ", st->session);
-	x11_draw_row(ctx, x0, y0, r++, line, false);
+		if (cx < bx + (MARGIN_H + CONTENT_W) * 8) {
+			XSetForeground(ctx->dpy, ctx->gc, ctx->white);
+			XFillRectangle(ctx->dpy, ctx->win, ctx->gc,
+				       (unsigned int)cx, (unsigned int)cy,
+				       8, 16);
+		}
+	}
 
-	format_field(line, "", st->error != NULL ? st->error : "");
-	x11_draw_row(ctx, x0, y0, r++, line, st->error != NULL);
+	/* Corners, exactly like ly: hints top-left, version bottom-left. */
+	if (cols > 0) {
+		size_t n = sizeof(hints) - 1;
 
-	format_field(line, "", "F1 shutdown  F2 reboot  F7 show");
-	x11_draw_row(ctx, x0, y0, r++, line, false);
+		if (n > (size_t)cols)
+			n = (size_t)cols;
+		x11_text(ctx, hints, n, 0, 0, 0);
+	}
+	if (rows > 0) {
+		snprintf(ver, sizeof(ver), "%s %s", PROGRAM_NAME,
+			 PROGRAM_VERSION);
+		x11_text(ctx, ver, strlen(ver), 0, (rows - 1) * 16, 0);
+	}
 
 	XFlush(ctx->dpy);
 }
 
-static int x11_measure_cells(Display *dpy, XftFont *font, int *cell_w,
-			     int *cell_h)
+/*
+ * Resolve the console font ly uses: $LY_CONSOLEFONT, --consolefont,
+ * /etc/vconsole.conf FONT=, then the running default.
+ */
+static int vconsole_font_path(char *buf, size_t len)
 {
-	XGlyphInfo extents;
-	const FcChar8 *sample = (const FcChar8 *)"M";
+	FILE *fp = fopen("/etc/vconsole.conf", "r");
+	char name[128] = "default8x16";
 
-	XftTextExtentsUtf8(dpy, font, sample, 1, &extents);
-	*cell_w = (int)extents.xOff;
-	*cell_h = (int)(font->ascent + font->descent);
-	if (*cell_w <= 0 || *cell_h <= 0)
-		return -1;
-	return 0;
+	if (fp != NULL) {
+		char line[256];
+
+		while (fgets(line, sizeof(line), fp) != NULL) {
+			if (strncmp(line, "FONT=", 5) == 0) {
+				size_t n = 0;
+
+				for (size_t i = 5; line[i] != '\0' &&
+				     line[i] != '\n' && n + 1 <
+				     sizeof(name); i++) {
+					if (line[i] != '"' && line[i] != '\'')
+						name[n++] = line[i];
+				}
+				name[n] = '\0';
+				break;
+			}
+		}
+		fclose(fp);
+	}
+	if (name[0] == '\0')
+		snprintf(name, sizeof(name), "%s", "default8x16");
+
+	const char *const cands[] = {
+		"/usr/share/kbd/consolefonts/%s.psfu.gz",
+		"/usr/share/kbd/consolefonts/%s.psf.gz",
+		"/usr/share/kbd/consolefonts/%s.gz",
+		NULL,
+	};
+
+	for (size_t i = 0; cands[i] != NULL; i++) {
+		int n = snprintf(buf, len, cands[i], name);
+
+		if (n > 0 && (size_t)n < len && access(buf, R_OK) == 0)
+			return 0;
+	}
+	return -1;
 }
 
 static int run_x11(Window parent)
@@ -436,7 +827,6 @@ static int run_x11(Window parent)
 	Display *dpy = XOpenDisplay(NULL);
 	saver_state_t st;
 	x11_ctx_t ctx;
-	char pattern[256];
 	Window win = parent;
 	int width = 800;
 	int height = 600;
@@ -483,55 +873,56 @@ static int run_x11(Window parent)
 	ctx.dpy = dpy;
 	ctx.screen = screen;
 	ctx.win = win;
-	snprintf(pattern, sizeof(pattern), "%s:size=%.1f", g_font_name,
-		 g_font_size);
-	ctx.font = XftFontOpenName(dpy, screen, pattern);
-	if (ctx.font == NULL) {
-		fprintf(stderr, PROGRAM_NAME ": cannot load font '%s'\n",
-			pattern);
-		if (parent == 0)
-			XDestroyWindow(dpy, win);
-		XCloseDisplay(dpy);
-		return EXIT_FAILURE;
-	}
-	if (x11_measure_cells(dpy, ctx.font, &ctx.cell_w, &ctx.cell_h) != 0) {
-		fprintf(stderr, PROGRAM_NAME ": cannot measure font\n");
-		XftFontClose(dpy, ctx.font);
-		if (parent == 0)
-			XDestroyWindow(dpy, win);
-		XCloseDisplay(dpy);
-		return EXIT_FAILURE;
+	ctx.depth = DefaultDepth(dpy, screen);
+	{
+		char path[512];
+
+		if (g_consolefont != NULL) {
+			if (psf_load(&ctx.font, g_consolefont) != 0) {
+				fprintf(stderr,
+					PROGRAM_NAME ": cannot load '%s'\n",
+					g_consolefont);
+				if (parent == 0)
+					XDestroyWindow(dpy, win);
+				XCloseDisplay(dpy);
+				return EXIT_FAILURE;
+			}
+		} else if (vconsole_font_path(path, sizeof(path)) == 0 &&
+			   psf_load(&ctx.font, path) == 0) {
+			/* exact console font ly uses */
+		} else if (psf_load(&ctx.font,
+				    "/usr/share/kbd/consolefonts/default8x16.psfu.gz") == 0) {
+			/* last resort */
+		} else {
+			fprintf(stderr,
+				PROGRAM_NAME ": no console font found "
+				"(see --consolefont)\n");
+			if (parent == 0)
+				XDestroyWindow(dpy, win);
+			XCloseDisplay(dpy);
+			return EXIT_FAILURE;
+		}
 	}
 
 	ctx.gc = XCreateGC(dpy, win, 0, NULL);
 	XSetForeground(dpy, ctx.gc, WhitePixel(dpy, screen));
 	XSetBackground(dpy, ctx.gc, BlackPixel(dpy, screen));
-	ctx.draw = XftDrawCreate(dpy, win,
-				 DefaultVisual(dpy, screen),
-				 DefaultColormap(dpy, screen));
-	if (ctx.draw == NULL) {
-		fprintf(stderr, PROGRAM_NAME ": cannot create Xft draw\n");
-		XFreeGC(dpy, ctx.gc);
-		XftFontClose(dpy, ctx.font);
-		if (parent == 0)
-			XDestroyWindow(dpy, win);
-		XCloseDisplay(dpy);
-		return EXIT_FAILURE;
-	}
-	if (!XftColorAllocName(dpy, DefaultVisual(dpy, screen),
-			       DefaultColormap(dpy, screen), "white",
-			       &ctx.white) ||
-	    !XftColorAllocName(dpy, DefaultVisual(dpy, screen),
-			       DefaultColormap(dpy, screen), "red",
-			       &ctx.red)) {
-		fprintf(stderr, PROGRAM_NAME ": cannot allocate colors\n");
-		XftDrawDestroy(ctx.draw);
-		XFreeGC(dpy, ctx.gc);
-		XftFontClose(dpy, ctx.font);
-		if (parent == 0)
-			XDestroyWindow(dpy, win);
-		XCloseDisplay(dpy);
-		return EXIT_FAILURE;
+	ctx.white = WhitePixel(dpy, screen);
+	{
+		XColor red = { .red = 65535, .green = 0, .blue = 0,
+			       .flags = DoRed | DoGreen | DoBlue };
+
+		if (!XAllocColor(dpy, DefaultColormap(dpy, screen), &red)) {
+			fprintf(stderr,
+				PROGRAM_NAME ": cannot allocate red\n");
+			XFreeGC(dpy, ctx.gc);
+			psf_free(&ctx.font);
+			if (parent == 0)
+				XDestroyWindow(dpy, win);
+			XCloseDisplay(dpy);
+			return EXIT_FAILURE;
+		}
+		ctx.red = red.pixel;
 	}
 
 	XSelectInput(dpy, win, ExposureMask | KeyPressMask | StructureNotifyMask);
@@ -574,7 +965,8 @@ static int run_x11(Window parent)
 				st.error = NULL;
 			} else if (sym == XK_F7) {
 				st.show_password = !st.show_password;
-			} else if (sym == XK_F1 || sym == XK_F2) {
+			} else if (sym == XK_F1 || sym == XK_F2 ||
+				   sym == XK_F5 || sym == XK_F6) {
 				st.error = "disabled in saver";
 			} else if (n == 1 && buf[0] >= 32 && buf[0] < 127) {
 				if (st.password_len < MAX_PASSWORD) {
@@ -588,13 +980,14 @@ static int run_x11(Window parent)
 	}
 
 	state_release(&st);
-	XftColorFree(dpy, DefaultVisual(dpy, screen),
-		     DefaultColormap(dpy, screen), &ctx.white);
-	XftColorFree(dpy, DefaultVisual(dpy, screen),
-		     DefaultColormap(dpy, screen), &ctx.red);
-	XftDrawDestroy(ctx.draw);
+	for (uint32_t g = 0; g < 512; g++) {
+		for (int c = 0; c < 2; c++) {
+			if (ctx.have_cache[g][c])
+				XFreePixmap(dpy, ctx.cache[g][c]);
+		}
+	}
+	psf_free(&ctx.font);
 	XFreeGC(dpy, ctx.gc);
-	XftFontClose(dpy, ctx.font);
 	if (parent == 0) {
 		XUngrabKeyboard(dpy, CurrentTime);
 		XUngrabPointer(dpy, CurrentTime);
@@ -612,9 +1005,9 @@ static void usage(const char *argv0)
 	       "  --tty             termbox2 fullscreen (testing, Ctrl-C exits)\n"
 	       "  -root             X11 fullscreen saver (xfce4-screensaver)\n"
 	       "  -window-id W      X11 preview into window W\n"
-	       "  --font NAME       Xft font (default: %s)\n"
-	       "  --font-size PTS   Xft size in points (default: %.1f)\n",
-	       argv0, DEFAULT_FONT, DEFAULT_FONT_SIZE);
+	       "  --consolefont P   console .psf(.gz) to blit "
+	       "(default: /etc/vconsole.conf FONT)\n",
+	       argv0);
 }
 
 int main(int argc, char *argv[])
@@ -649,19 +1042,9 @@ int main(int argc, char *argv[])
 			    strcmp(argv[i], "--display") == 0) &&
 			   i + 1 < argc) {
 			i++; /* xscreensaver compatibility: ignored */
-		} else if (strcmp(argv[i], "--font") == 0 && i + 1 < argc) {
-			g_font_name = argv[++i];
-		} else if (strcmp(argv[i], "--font-size") == 0 &&
-			   i + 1 < argc) {
-			char *end = NULL;
-
-			g_font_size = strtod(argv[++i], &end);
-			if (end == argv[i] || *end != '\0' ||
-			    g_font_size < 6.0 || g_font_size > 72.0) {
-				fprintf(stderr,
-					PROGRAM_NAME ": invalid font size\n");
-				return EXIT_FAILURE;
-			}
+		} else if ((strcmp(argv[i], "--consolefont") == 0 ||
+			    strcmp(argv[i], "--font") == 0) && i + 1 < argc) {
+			g_consolefont = argv[++i];
 		} else {
 			fprintf(stderr, PROGRAM_NAME ": unknown option '%s'\n",
 				argv[i]);
