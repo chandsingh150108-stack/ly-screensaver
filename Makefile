@@ -99,7 +99,10 @@ endif
 all: $(TARGET)
 
 $(OBJ): $(GEN) src/shared.h src/signals.h
+src/main.o: src/x11.h vendor/termbox2.h
+src/shared.o: src/builtin_font.h
 src/x11.o: src/x11.h
+src/wayland.o: src/wayland.h
 
 $(TARGET): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)

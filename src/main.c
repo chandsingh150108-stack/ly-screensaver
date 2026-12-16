@@ -27,6 +27,7 @@
  *   -root         X11 fullscreen override-redirect window (standalone lock)
  *   -window-id W  draw into an existing X window W (preview / testing)
  *   --wayland     Wayland fullscreen lock via ext-session-lock-v1
+ *   --delegate    ask desktop's native locker to lock (GNOME/loginctl)
  *
  * Authentication is done via PAM (service "ly-screensaver", installed
  * as /etc/pam.d/ly-screensaver, falling back to "login").
@@ -40,6 +41,9 @@
 #include "shared.h"
 #include "signals.h"
 #include "x11.h"
+#ifdef HAVE_WAYLAND
+#include "wayland.h"
+#endif
 
 #include <errno.h>
 #include <stdio.h>
@@ -281,10 +285,6 @@ static int dump_ppm(const char *path, int width, int height)
 	return EXIT_SUCCESS;
 }
 
-#ifdef HAVE_WAYLAND
-int run_wayland(void);
-#endif
-
 static void usage(const char *argv0)
 {
 	printf("Usage: %s [--tty | -root | -window-id ID | --wayland] [options]\n"
@@ -332,7 +332,7 @@ int main(int argc, char *argv[])
 			char *end = NULL;
 
 			wid = strtoul(argv[++i], &end, 0);
-			if (end == argv[i] || *end != '\0') {
+			if (end == argv[i] || *end != '\0' || wid == 0) {
 				fprintf(stderr,
 					PROGRAM_NAME ": invalid window id\n");
 				return EXIT_FAILURE;

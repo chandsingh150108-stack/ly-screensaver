@@ -9,6 +9,7 @@
 #define _GNU_SOURCE /* memfd_create */
 #include "shared.h"
 #include "signals.h"
+#include "wayland.h"
 
 #include "ext-session-lock-v1-client-protocol.h"
 
