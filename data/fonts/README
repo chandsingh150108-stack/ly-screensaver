@@ -1,0 +1,10 @@
+default8x16.psfu.gz
+===================
+
+Verbatim console font from kbd 2.10.0
+(data/consolefonts/default8x16.psfu.gz).
+
+The kbd package is distributed under GPL-2.0-or-later. The font is
+redistributed here under GPL-2.0 terms and the glyph data is embedded in
+src/builtin_font.c as the last-resort 8x16 fallback when no system console
+font is installed. Systems with their own console font still take priority.

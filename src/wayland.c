@@ -591,7 +591,6 @@ int run_wayland(void)
 {
 	struct wl_app app;
 	struct pollfd pfds[3];
-	char font_path[512];
 
 	memset(&app, 0, sizeof(app));
 	wl_list_init(&app.outputs);
@@ -609,22 +608,13 @@ int run_wayland(void)
 		return EXIT_FAILURE;
 	}
 
-	if (g_consolefont != NULL) {
-		if (psf_load(&app.font, g_consolefont) != 0) {
+	if (console_font_load(&app.font) != 0) {
+		if (g_consolefont != NULL)
 			fprintf(stderr, PROGRAM_NAME ": cannot load '%s'\n",
 				g_consolefont);
-			wl_display_disconnect(app.display);
-			return EXIT_FAILURE;
-		}
-	} else if (console_font_path(font_path, sizeof(font_path)) == 0 &&
-		   psf_load(&app.font, font_path) == 0) {
-		/* exact console font ly uses */
-	} else if (psf_load(&app.font,
-			    "/usr/share/kbd/consolefonts/default8x16.psfu.gz") == 0) {
-		/* last resort */
-	} else {
-		fprintf(stderr, PROGRAM_NAME ": no console font found "
-			"(see --consolefont)\n");
+		else
+			fprintf(stderr,
+				PROGRAM_NAME ": cannot load console font\n");
 		wl_display_disconnect(app.display);
 		return EXIT_FAILURE;
 	}

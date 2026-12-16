@@ -8,7 +8,7 @@ BINDIR = $(PREFIX)/bin
 PAMDIR = /etc/pam.d
 
 TARGET = ly-screensaver
-OBJ = src/main.o src/shared.o src/signals.o
+OBJ = src/main.o src/shared.o src/signals.o src/builtin_font.o
 
 # X11 backend: optional. Auto-detected when headers/libs are present;
 # override with `make X11=0` (Wayland/TTY-only) or `make X11=1`.

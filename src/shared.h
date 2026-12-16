@@ -106,14 +106,23 @@ void pad_copy(char *buf, size_t width, const char *text);
 void psf_free(psf_t *f);
 
 /*
- * Load a Linux console font (.psf/.psfu, plain or gzipped). PSF2 with a
- * unicode table gives the real ┌─┐│└┘ glyphs; anything without a table
- * uses ly's ASCII (+-|) fallback. Returns 0 on success.
+ * Load a Linux console font (.psf/.psfu, plain or gzipped, or raw PSF
+ * bytes from memory). PSF2 with a unicode table gives the real ┌─┐│└┘
+ * glyphs; anything without a table uses ly's ASCII (+-|) fallback.
+ * Only 8x16 glyph cells are accepted. Returns 0 on success.
  */
 int psf_load(psf_t *f, const char *path);
+int psf_load_mem(psf_t *f, const uint8_t *data, size_t len);
 
 /* Resolve the console font ly uses (vconsole.conf + distro dirs). */
 int console_font_path(char *buf, size_t len);
+
+/*
+ * Load the configured console font: --consolefont if set (must be
+ * valid), otherwise vconsole.conf/distro fonts, otherwise the embedded
+ * 8x16 fallback. Returns 0 on success.
+ */
+int console_font_load(psf_t *f);
 
 /*
  * Feed one backend-neutral keypress into the locker state. keysym is an

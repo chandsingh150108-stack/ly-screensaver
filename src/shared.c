@@ -5,6 +5,7 @@
  */
 
 #include "shared.h"
+#include "builtin_font.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -600,12 +601,119 @@ static size_t utf8_decode(const uint8_t *p, size_t left, uint32_t *cp)
 	return 0;
 }
 
-void psf_free(psf_t *f)
+static void psf_init(psf_t *f)
 {
-	free(f->glyphs);
 	memset(f, 0, sizeof(*f));
 	for (size_t i = 0; i < 6; i++)
 		f->box[i] = -1;
+}
+
+void psf_free(psf_t *f)
+{
+	free(f->glyphs);
+	psf_init(f);
+}
+
+static int psf_parse(psf_t *f, const uint8_t *raw, size_t raw_len)
+{
+	bool have_table = false;
+	const uint8_t *table = NULL;
+	size_t table_len = 0;
+
+	if (raw_len >= 32 && raw[0] == 0x72 && raw[1] == 0xB5 &&
+	    raw[2] == 0x4A && raw[3] == 0x86) {
+		uint32_t headersize = rd32le(raw + 8);
+		uint32_t flags = rd32le(raw + 12);
+		uint32_t width, bpr;
+		size_t glyph_bytes;
+
+		f->nglyphs = rd32le(raw + 16);
+		f->charsize = rd32le(raw + 20);
+		f->gh = rd32le(raw + 24);
+		width = rd32le(raw + 28);
+		if (width != 8 || f->gh != CELL_H ||
+		    f->nglyphs == 0 || f->nglyphs > 512 ||
+		    f->charsize == 0 || f->charsize > 1024) {
+			return -1;
+		}
+		bpr = (width + 7) / 8;
+		if (f->charsize < bpr * f->gh ||
+		    headersize < 32 || headersize > raw_len) {
+			return -1;
+		}
+		glyph_bytes = (size_t)f->nglyphs * f->charsize;
+		if (glyph_bytes > raw_len - headersize)
+			return -1;
+		f->glyphs = malloc(glyph_bytes);
+		if (f->glyphs == NULL)
+			return -1;
+		memcpy(f->glyphs, raw + headersize, glyph_bytes);
+		if ((flags & 1) != 0) {
+			have_table = true;
+			table = raw + headersize + glyph_bytes;
+			table_len = raw_len - (size_t)(table - raw);
+		}
+	} else if (raw_len >= 4 && raw[0] == 0x36 && raw[1] == 0x04) {
+		uint32_t mode = raw[2];
+		size_t glyph_bytes;
+
+		f->nglyphs = (mode & 1) != 0 ? 512 : 256;
+		f->charsize = raw[3];
+		f->gh = f->charsize;
+		if (f->charsize != CELL_H)
+			return -1;
+		glyph_bytes = (size_t)f->nglyphs * f->charsize;
+		if (glyph_bytes > raw_len - 4)
+			return -1;
+		f->glyphs = malloc(glyph_bytes);
+		if (f->glyphs == NULL)
+			return -1;
+		memcpy(f->glyphs, raw + 4, glyph_bytes);
+	} else {
+		return -1;
+	}
+
+	if (have_table) {
+		uint32_t glyph = 0;
+		size_t i = 0;
+
+		while (i < table_len && glyph < f->nglyphs) {
+			if (table[i] == 0xFF) {
+				glyph++;
+				i++;
+				continue;
+			}
+			uint32_t cp = 0;
+			size_t n = utf8_decode(table + i, table_len - i,
+					       &cp);
+
+			if (n == 0) {
+				i++;
+				continue;
+			}
+			for (size_t b = 0; b < 6; b++) {
+				if (cp == box_cps[b] && f->box[b] < 0)
+					f->box[b] = (int)glyph;
+			}
+			i += n;
+		}
+	}
+
+	f->ascii_box = f->box[0] < 0;
+	return 0;
+}
+
+/*
+ * Load a Linux console font from memory (.psf/.psfu bytes, uncompressed).
+ */
+int psf_load_mem(psf_t *f, const uint8_t *data, size_t len)
+{
+	if (f == NULL)
+		return -1;
+	psf_init(f);
+	if (data == NULL)
+		return -1;
+	return psf_parse(f, data, len);
 }
 
 /*
@@ -618,13 +726,11 @@ int psf_load(psf_t *f, const char *path)
 	uint8_t *raw = NULL;
 	size_t raw_len = 0, raw_cap = 0;
 	gzFile gz;
-	bool have_table = false;
-	const uint8_t *table = NULL;
-	size_t table_len = 0;
+	int rc;
 
-	memset(f, 0, sizeof(*f));
-	for (size_t i = 0; i < 6; i++)
-		f->box[i] = -1;
+	if (f == NULL || path == NULL)
+		return -1;
+	psf_init(f);
 
 	gz = gzopen(path, "rb");
 	if (gz == NULL)
@@ -656,116 +762,14 @@ int psf_load(psf_t *f, const char *path)
 	}
 	gzclose(gz);
 
-	if (raw_len >= 32 && raw[0] == 0x72 && raw[1] == 0xB5 &&
-	    raw[2] == 0x4A && raw[3] == 0x86) {
-		uint32_t headersize = rd32le(raw + 8);
-		uint32_t flags = rd32le(raw + 12);
-		uint32_t width, bpr;
-
-		f->nglyphs = rd32le(raw + 16);
-		f->charsize = rd32le(raw + 20);
-		f->gh = rd32le(raw + 24);
-		width = rd32le(raw + 28);
-		if (width != 8 || f->gh != CELL_H ||
-		    f->nglyphs == 0 || f->nglyphs > 512 ||
-		    f->charsize == 0) {
-			free(raw);
-			return -1;
-		}
-		bpr = (width + 7) / 8;
-		if (f->charsize < bpr * f->gh) {
-			free(raw);
-			return -1;
-		}
-		if (headersize + (size_t)f->nglyphs * f->charsize >
-		    raw_len) {
-			free(raw);
-			return -1;
-		}
-		f->glyphs = malloc((size_t)f->nglyphs * f->charsize);
-		if (f->glyphs == NULL) {
-			free(raw);
-			return -1;
-		}
-		memcpy(f->glyphs, raw + headersize,
-		       (size_t)f->nglyphs * f->charsize);
-		if ((flags & 1) != 0) {
-			have_table = true;
-			table = raw + headersize +
-				(size_t)f->nglyphs * f->charsize;
-			table_len = raw_len - (size_t)(table - raw);
-		}
-	} else if (raw_len >= 4 && raw[0] == 0x36 && raw[1] == 0x04) {
-		uint32_t mode = raw[2];
-
-		f->nglyphs = (mode & 1) != 0 ? 512 : 256;
-		f->charsize = raw[3];
-		f->gh = f->charsize;
-		if (f->charsize != CELL_H ||
-		    4 + (size_t)f->nglyphs * f->charsize > raw_len) {
-			free(raw);
-			return -1;
-		}
-		f->glyphs = malloc((size_t)f->nglyphs * f->charsize);
-		if (f->glyphs == NULL) {
-			free(raw);
-			return -1;
-		}
-		memcpy(f->glyphs, raw + 4,
-		       (size_t)f->nglyphs * f->charsize);
-	} else {
-		free(raw);
-		return -1;
-	}
-
-	if (have_table) {
-		uint32_t glyph = 0;
-		size_t i = 0;
-
-		while (i < table_len && glyph < f->nglyphs) {
-			if (table[i] == 0xFF) {
-				glyph++;
-				i++;
-				continue;
-			}
-			uint32_t cp = 0;
-			size_t n = utf8_decode(table + i, table_len - i,
-					       &cp);
-
-			if (n == 0) {
-				i++;
-				continue;
-			}
-			for (size_t b = 0; b < 6; b++) {
-				if (cp == box_cps[b] && f->box[b] < 0)
-					f->box[b] = (int)glyph;
-			}
-			i += n;
-		}
-	}
-
+	rc = psf_parse(f, raw, raw_len);
 	free(raw);
-	f->ascii_box = f->box[0] < 0;
-	return 0;
+	return rc;
 }
 
-/*
- * Resolve the console font ly uses. Search order:
- *   1. --consolefont path (explicit override)
- *   2. FONT= from /etc/vconsole.conf (systemd distros: Arch, Fedora, ...)
- *      looked up in every known console font directory
- *   3. well-known 8x16 defaults in every known directory
- * Known directories cover Arch/Fedora/Gentoo (/usr/share/kbd/...) and
- * Debian/Ubuntu (/usr/share/consolefonts from console-setup).
- */
-static int font_in_dirs(char *buf, size_t len, const char *name)
+static int font_in_dir(char *buf, size_t len, const char *dir,
+		       const char *name)
 {
-	static const char *const dirs[] = {
-		"/usr/share/kbd/consolefonts",
-		"/usr/share/consolefonts",
-		"/usr/lib/kbd/consolefonts",
-		NULL,
-	};
 	static const char *const exts[] = {
 		".psfu.gz",
 		".psf.gz",
@@ -776,14 +780,51 @@ static int font_in_dirs(char *buf, size_t len, const char *name)
 		NULL,
 	};
 
-	for (size_t d = 0; dirs[d] != NULL; d++) {
-		for (size_t e = 0; exts[e] != NULL; e++) {
-			int n = snprintf(buf, len, "%s/%s%s", dirs[d],
-					 name, exts[e]);
+	for (size_t e = 0; exts[e] != NULL; e++) {
+		int n = snprintf(buf, len, "%s/%s%s", dir, name, exts[e]);
 
-			if (n > 0 && (size_t)n < len && access(buf, R_OK) == 0)
-				return 0;
+		if (n > 0 && (size_t)n < len && access(buf, R_OK) == 0)
+			return 0;
+	}
+	return -1;
+}
+
+static int font_in_dirs(char *buf, size_t len, const char *name)
+{
+	static const char *const dirs[] = {
+		"/usr/share/kbd/consolefonts",
+		"/usr/share/consolefonts",
+		"/usr/lib/kbd/consolefonts",
+		NULL,
+	};
+	const char *env = getenv("LY_SCREENSAVER_FONT_DIRS");
+
+	if (env != NULL) {
+		const char *p = env;
+
+		while (*p != '\0') {
+			const char *end = strchr(p, ':');
+			size_t dlen = end != NULL ? (size_t)(end - p) :
+						    strlen(p);
+
+			if (dlen > 0 && dlen < 256) {
+				char dir[256];
+
+				memcpy(dir, p, dlen);
+				dir[dlen] = '\0';
+				if (font_in_dir(buf, len, dir, name) == 0)
+					return 0;
+			}
+			if (end == NULL)
+				break;
+			p = end + 1;
 		}
+		return -1;
+	}
+
+	for (size_t d = 0; dirs[d] != NULL; d++) {
+		if (font_in_dir(buf, len, dirs[d], name) == 0)
+			return 0;
 	}
 	return -1;
 }
@@ -827,6 +868,23 @@ int console_font_path(char *buf, size_t len)
 			return 0;
 	}
 	return -1;
+}
+
+/*
+ * Load the configured console font: --consolefont if requested (must be
+ * valid), otherwise vconsole.conf/distro fonts, otherwise the embedded
+ * 8x16 fallback. Returns 0 on success.
+ */
+int console_font_load(psf_t *f)
+{
+	char path[512];
+
+	if (g_consolefont != NULL)
+		return psf_load(f, g_consolefont);
+	if (console_font_path(path, sizeof(path)) == 0 &&
+	    psf_load(f, path) == 0)
+		return 0;
+	return psf_load_mem(f, ly_builtin_font, ly_builtin_font_len);
 }
 
 /* --- software rendering into XRGB8888 (backend-neutral) --- */

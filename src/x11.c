@@ -271,34 +271,17 @@ static int run_x11_window(Window parent)
 	ctx.screen = screen;
 	ctx.win = win;
 	ctx.depth = DefaultDepth(dpy, screen);
-	{
-		char path[512];
-
-		if (g_consolefont != NULL) {
-			if (psf_load(&ctx.font, g_consolefont) != 0) {
-				fprintf(stderr,
-					PROGRAM_NAME ": cannot load '%s'\n",
-					g_consolefont);
-				if (parent == 0)
-					XDestroyWindow(dpy, win);
-				XCloseDisplay(dpy);
-				return EXIT_FAILURE;
-			}
-		} else if (console_font_path(path, sizeof(path)) == 0 &&
-			   psf_load(&ctx.font, path) == 0) {
-			/* exact console font ly uses */
-		} else if (psf_load(&ctx.font,
-				    "/usr/share/kbd/consolefonts/default8x16.psfu.gz") == 0) {
-			/* last resort */
-		} else {
+	if (console_font_load(&ctx.font) != 0) {
+		if (g_consolefont != NULL)
+			fprintf(stderr, PROGRAM_NAME ": cannot load '%s'\n",
+				g_consolefont);
+		else
 			fprintf(stderr,
-				PROGRAM_NAME ": no console font found "
-				"(see --consolefont)\n");
-			if (parent == 0)
-				XDestroyWindow(dpy, win);
-			XCloseDisplay(dpy);
-			return EXIT_FAILURE;
-		}
+				PROGRAM_NAME ": cannot load console font\n");
+		if (parent == 0)
+			XDestroyWindow(dpy, win);
+		XCloseDisplay(dpy);
+		return EXIT_FAILURE;
 	}
 
 	ctx.gc = XCreateGC(dpy, win, 0, NULL);
