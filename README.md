@@ -38,9 +38,13 @@ file: bit-identical.
 - Real locking via PAM (own `ly-screensaver` service, installed to
   `/etc/pam.d/`, fallback `login`). Success exits 0; nothing else
   dismisses the locker.
-- Safe defaults: `F1`/`F2`/`F5`/`F6` report `disabled in saver`,
-  `F7` toggles password visibility, `Esc` clears the message,
-  passwords are `mlock()`ed and wiped, `SIGTERM`/`SIGINT` handled.
+- Functional function keys just like ly: `F1` shuts down, `F2` reboots
+  (`systemctl --no-ask-password`, falling back to `loginctl` and
+  `shutdown`), `F5`/`F6` decrease/increase brightness in 10% steps
+  (`brightnessctl`, with a `/sys/class/backlight` fallback), and `F7`
+  toggles password visibility. Failures show `failed to ...` on the
+  info line; `Esc` clears the message. Passwords are `mlock()`ed and
+  wiped, `SIGTERM`/`SIGINT` handled.
 - One deliberate difference: the bottom-left line reads
   `ly-screensaver <version>` instead of `Ly version <version>`.
   Everything else (positions, labels, hints, colors, glyphs) matches.
@@ -54,6 +58,8 @@ file: bit-identical.
 - `termbox2.h` is vendored under `vendor/` (MIT, see header)
 - A Linux console font, e.g.
   `/usr/share/kbd/consolefonts/default8x16.psfu.gz` (package `kbd`)
+- Optional: `brightnessctl` for the `F5`/`F6` brightness keys (a
+  sysfs backlight fallback is used when it is absent)
 
 ## Build
 
@@ -116,8 +122,8 @@ echo "Hidden=true" >> ~/.config/autostart/xfce4-screensaver.desktop
 ```
 
 `xflock4` (`Ctrl+Alt+L`) then locks with the ly box. Unlock with your
-login password + `Enter`. (`F1`/`F2`/`F5`/`F6` report `disabled in
-saver` by design; `F7` reveals the password.)
+login password + `Enter`. `F1` shuts down, `F2` reboots, `F5`/`F6`
+adjust brightness, and `F7` reveals the password.
 
 ## Use on Wayland
 

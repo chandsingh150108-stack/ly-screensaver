@@ -6,12 +6,16 @@
 
 #include "shared.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <security/pam_appl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -132,6 +136,136 @@ bool authenticate(saver_state_t *st)
 	return pam_try_service("login", st) == PAM_SUCCESS;
 }
 
+/* Run argv[0] (looked up in PATH), discarding its output. Returns true
+ * only when it exits 0. */
+static bool run_silent(char *const argv[])
+{
+	pid_t pid = fork();
+	int status;
+
+	if (pid < 0)
+		return false;
+	if (pid == 0) {
+		int devnull = open("/dev/null", O_RDWR);
+
+		if (devnull >= 0) {
+			(void)dup2(devnull, STDIN_FILENO);
+			(void)dup2(devnull, STDOUT_FILENO);
+			(void)dup2(devnull, STDERR_FILENO);
+			if (devnull > STDERR_FILENO)
+				close(devnull);
+		}
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return false;
+	}
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static long read_long_file(const char *path)
+{
+	FILE *fp = fopen(path, "r");
+	long value = -1;
+
+	if (fp == NULL)
+		return -1;
+	if (fscanf(fp, "%ld", &value) != 1)
+		value = -1;
+	fclose(fp);
+	return value;
+}
+
+/* Fallback when brightnessctl is not installed: step the first usable
+ * /sys/class/backlight device by 10% of its maximum. */
+static bool sysfs_brightness_step(bool up)
+{
+	DIR *dir = opendir("/sys/class/backlight");
+	struct dirent *ent;
+	bool ok = false;
+
+	if (dir == NULL)
+		return false;
+	while (!ok && (ent = readdir(dir)) != NULL) {
+		char path[512];
+		long maximum, current, step, next;
+		FILE *fp;
+
+		if (ent->d_name[0] == '.')
+			continue;
+		(void)snprintf(path, sizeof(path),
+			       "/sys/class/backlight/%s/max_brightness",
+			       ent->d_name);
+		maximum = read_long_file(path);
+		if (maximum <= 0)
+			continue;
+		(void)snprintf(path, sizeof(path),
+			       "/sys/class/backlight/%s/brightness",
+			       ent->d_name);
+		current = read_long_file(path);
+		if (current < 0)
+			continue;
+		step = maximum / 10;
+		if (step < 1)
+			step = 1;
+		next = up ? current + step : current - step;
+		if (next < 1)
+			next = 1;
+		if (next > maximum)
+			next = maximum;
+		fp = fopen(path, "w");
+		if (fp != NULL) {
+			int rc = fprintf(fp, "%ld\n", next);
+
+			if (fclose(fp) == 0 && rc > 0)
+				ok = true;
+		}
+	}
+	closedir(dir);
+	return ok;
+}
+
+static bool change_brightness(bool up)
+{
+	char *const argv[] = {
+		"brightnessctl", "-q", "-n", "s",
+		up ? "+10%" : "10%-", NULL
+	};
+
+	if (run_silent(argv))
+		return true;
+	return sysfs_brightness_step(up);
+}
+
+static bool run_power_action(bool reboot)
+{
+	if (reboot) {
+		char *const sc[] = { "systemctl", "--no-ask-password",
+				     "reboot", NULL };
+		char *const lc[] = { "loginctl", "reboot", NULL };
+		char *const sd[] = { "shutdown", "-r", "now", NULL };
+
+		if (run_silent(sc))
+			return true;
+		if (run_silent(lc))
+			return true;
+		return run_silent(sd);
+	} else {
+		char *const sc[] = { "systemctl", "--no-ask-password",
+				     "poweroff", NULL };
+		char *const lc[] = { "loginctl", "poweroff", NULL };
+		char *const sd[] = { "shutdown", "-h", "now", NULL };
+
+		if (run_silent(sc))
+			return true;
+		if (run_silent(lc))
+			return true;
+		return run_silent(sd);
+	}
+}
+
 bool locker_keypress(saver_state_t *st, uint32_t keysym, uint32_t ch)
 {
 	if (keysym == LK_RETURN || keysym == LK_KP_ENTER) {
@@ -147,9 +281,17 @@ bool locker_keypress(saver_state_t *st, uint32_t keysym, uint32_t ch)
 		st->error = NULL;
 	} else if (keysym == LK_F7) {
 		st->show_password = !st->show_password;
-	} else if (keysym == LK_F1 || keysym == LK_F2 ||
-		   keysym == LK_F5 || keysym == LK_F6) {
-		st->error = "disabled in saver";
+	} else if (keysym == LK_F1) {
+		if (!run_power_action(false))
+			st->error = "failed to shut down";
+	} else if (keysym == LK_F2) {
+		if (!run_power_action(true))
+			st->error = "failed to reboot";
+	} else if (keysym == LK_F5 || keysym == LK_F6) {
+		if (change_brightness(keysym == LK_F6))
+			st->error = NULL;
+		else
+			st->error = "failed to change brightness";
 	} else if (ch >= 32 && ch < 127) {
 		if (st->password_len < MAX_PASSWORD) {
 			st->password[st->password_len++] = (char)ch;
