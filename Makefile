@@ -1,6 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O2
 CFLAGS += -std=c11 -Wall -Wextra -pedantic -D_POSIX_C_SOURCE=200809L
+LDFLAGS ?=
 LDLIBS = -lpam -lz
 
 PREFIX ?= /usr/local
@@ -105,7 +106,7 @@ src/x11.o: src/x11.h
 src/wayland.o: src/wayland.h
 
 $(TARGET): $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libpam0g-dev zlib1g-dev \
+            libx11-dev libwayland-dev libwayland-bin \
+            wayland-protocols libxkbcommon-dev
+
+      - name: Strict build matrix
+        run: |
+          set -eux
+          make
+          make clean
+          make X11=0
+          test -x ly-screensaver
+          ! ldd ly-screensaver | grep -qi libX11
+          make clean
+          make WAYLAND=0
+          make clean
+          make X11=0 WAYLAND=0
+          make clean
+          make
+
+      - name: Self-tests
+        run: |
+          set -eux
+          ./ly-screensaver --version
+          LY_SCREENSAVER_FONT_DIRS=/nonexistent \
+            ./ly-screensaver --dump-ppm /tmp/lock.ppm 800x600
+          test -s /tmp/lock.ppm
+
+  fedora-build:
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          dnf install -y \
+            gcc make pkgconf-pkg-config \
+            pam-devel zlib-devel \
+            libX11-devel wayland-devel \
+            wayland-protocols-devel libxkbcommon-devel
+
+      - name: Build and dump self-test
+        run: |
+          set -eux
+          make
+          ./ly-screensaver --version
+          LY_SCREENSAVER_FONT_DIRS=/nonexistent \
+            ./ly-screensaver --dump-ppm /tmp/lock.ppm 800x600
+          test -s /tmp/lock.ppm

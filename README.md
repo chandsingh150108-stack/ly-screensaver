@@ -72,6 +72,21 @@ file: bit-identical.
 - Optional: `brightnessctl` for the `F5`/`F6` brightness keys (a
   sysfs backlight fallback is used when it is absent)
 
+## Packaging and distro integration
+
+- **Nix / NixOS:** top-level `flake.nix` and `default.nix` provide the
+  package, overlay and `programs.ly-screensaver` NixOS module (installs
+  the package and `/etc/pam.d/ly-screensaver`).
+- **Void Linux:** `packaging/void/template` is a ready-to-use xbps-src
+  template.
+- **Gentoo:** `packaging/gentoo/ly-screensaver-0.5.0.ebuild` plus
+  `Manifest` provide a local overlay ebuild with `X` and `wayland` USE
+  flags.
+
+See [packaging/README.md](packaging/README.md) for install commands and
+distro-specific notes. The release source tarball used by distro packages
+is the `v0.5.0` git tag.
+
 ## Build
 
 ```sh
