@@ -8,6 +8,7 @@
 
 #define _GNU_SOURCE /* memfd_create */
 #include "shared.h"
+#include "signals.h"
 
 #include "ext-session-lock-v1-client-protocol.h"
 
@@ -23,7 +24,6 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
-#include <signal.h>
 
 struct wl_output_state;
 
@@ -42,7 +42,6 @@ struct wl_app {
 	struct xkb_state *xkb_state;
 	saver_state_t state;
 	psf_t font;
-	int sig_pipe[2];
 	bool locked;     /* lock object is live */
 	bool lock_active; /* compositor confirmed the session is locked */
 	bool done;       /* main loop should exit */
@@ -566,44 +565,7 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = registry_global_remove,
 };
 
-/* --- signals via non-blocking self-pipe (async-signal-safe) --- */
-
-static int wl_sig_write = -1;
-
-static void on_wl_signal(int sig)
-{
-	char c = (char)sig;
-
-	if (wl_sig_write >= 0) {
-		ssize_t n = write(wl_sig_write, &c, 1);
-
-		(void)n;
-	}
-}
-
-static bool wl_set_nonblock(int fd)
-{
-	int flags = fcntl(fd, F_GETFL);
-
-	if (flags < 0)
-		return false;
-	return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
-static void drain_sig_pipe(int fd)
-{
-	char buf[32];
-
-	for (;;) {
-		ssize_t n = read(fd, buf, sizeof(buf));
-
-		if (n > 0)
-			continue;
-		if (n < 0 && errno == EINTR)
-			continue;
-		break;
-	}
-}
+/* --- output teardown helper --- */
 
 static void destroy_output_surfaces(struct wl_app *app)
 {
@@ -628,15 +590,12 @@ static void destroy_output_surfaces(struct wl_app *app)
 int run_wayland(void)
 {
 	struct wl_app app;
-	struct sigaction sa;
 	struct pollfd pfds[3];
 	char font_path[512];
 
 	memset(&app, 0, sizeof(app));
 	wl_list_init(&app.outputs);
 	app.exit_status = EXIT_FAILURE;
-	app.sig_pipe[0] = -1;
-	app.sig_pipe[1] = -1;
 
 	if (getenv("WAYLAND_DISPLAY") == NULL && getenv("WAYLAND_SOCKET") == NULL) {
 		fprintf(stderr, PROGRAM_NAME ": no Wayland display found "
@@ -698,35 +657,9 @@ int run_wayland(void)
 		goto fail;
 	}
 
-	if (pipe(app.sig_pipe) != 0) {
-		fprintf(stderr, PROGRAM_NAME ": cannot create signal pipe: %s\n",
-			strerror(errno));
-		goto fail;
-	}
-	if (!wl_set_nonblock(app.sig_pipe[0]) ||
-	    !wl_set_nonblock(app.sig_pipe[1])) {
-		fprintf(stderr, PROGRAM_NAME ": cannot configure signal pipe: %s\n",
-			strerror(errno));
-		close(app.sig_pipe[0]);
-		close(app.sig_pipe[1]);
-		app.sig_pipe[0] = -1;
-		app.sig_pipe[1] = -1;
-		goto fail;
-	}
-	wl_sig_write = app.sig_pipe[1];
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = on_wl_signal;
-	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = 0;
-	if (sigaction(SIGTERM, &sa, NULL) != 0 ||
-	    sigaction(SIGINT, &sa, NULL) != 0) {
+	if (signals_install() != 0) {
 		fprintf(stderr, PROGRAM_NAME ": cannot install signal handlers: %s\n",
 			strerror(errno));
-		wl_sig_write = -1;
-		close(app.sig_pipe[0]);
-		close(app.sig_pipe[1]);
-		app.sig_pipe[0] = -1;
-		app.sig_pipe[1] = -1;
 		goto fail;
 	}
 
@@ -743,7 +676,7 @@ int run_wayland(void)
 
 	pfds[0].fd = wl_display_get_fd(app.display);
 	pfds[0].events = POLLIN;
-	pfds[1].fd = app.sig_pipe[0];
+	pfds[1].fd = signals_fd();
 	pfds[1].events = POLLIN;
 
 	while (!app.done) {
@@ -796,7 +729,7 @@ int run_wayland(void)
 			break;
 		}
 		if (pfds[1].revents & (POLLIN | POLLHUP)) {
-			drain_sig_pipe(app.sig_pipe[0]);
+			signals_drain();
 			wl_display_cancel_read(app.display);
 			app.exit_status = EXIT_FAILURE;
 			app.done = true;
@@ -836,11 +769,7 @@ int run_wayland(void)
 	}
 
 fail_loop:
-	wl_sig_write = -1;
-	if (app.sig_pipe[0] >= 0)
-		close(app.sig_pipe[0]);
-	if (app.sig_pipe[1] >= 0)
-		close(app.sig_pipe[1]);
+	signals_uninstall();
 	if (app.lock != NULL) {
 		if (app.lock_active)
 			ext_session_lock_v1_unlock_and_destroy(app.lock);
