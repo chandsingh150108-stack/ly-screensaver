@@ -147,6 +147,13 @@ int locker_auth_fd(const saver_state_t *st);
 bool locker_auth_poll(saver_state_t *st);
 
 /*
+ * Ask the desktop's native locker to lock (GNOME ScreenSaver via gdbus,
+ * or loginctl lock-session). Used only by explicit --delegate; the UI is
+ * the desktop's, not ly-screensaver's. Returns true if a request succeeded.
+ */
+bool native_lock_delegate(void);
+
+/*
  * Render the whole screen into a 32-bit XRGB8888 buffer (white =
  * 0x00ffffff, red = 0x00ff0000, black = 0). Used by the Wayland
  * backend and the --dump-ppm self-test.

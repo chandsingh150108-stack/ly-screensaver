@@ -294,6 +294,8 @@ static void usage(const char *argv0)
 #ifdef HAVE_WAYLAND
 	       "  --wayland         Wayland fullscreen lock (ext-session-lock)\n"
 #endif
+	       "  --delegate        ask the desktop native locker to lock "
+	       "(GNOME/loginctl)\n"
 	       "  --consolefont P   console .psf(.gz) to blit "
 	       "(default: console font, else built-in 8x16)\n"
 	       "  --session NAME    session label shown in the box "
@@ -309,6 +311,7 @@ int main(int argc, char *argv[])
 	bool use_tty = false;
 	bool use_root = false;
 	bool use_wayland = false;
+	bool use_delegate = false;
 	bool backend_forced = false;
 	unsigned long wid = 0;
 	const char *dump_path = NULL;
@@ -334,6 +337,8 @@ int main(int argc, char *argv[])
 		} else if (strcmp(argv[i], "--wayland") == 0) {
 			use_wayland = true;
 			backend_forced = true;
+		} else if (strcmp(argv[i], "--delegate") == 0) {
+			use_delegate = true;
 		} else if (strcmp(argv[i], "--help") == 0 ||
 			   strcmp(argv[i], "-h") == 0) {
 			usage(argv[0]);
@@ -375,6 +380,15 @@ int main(int argc, char *argv[])
 
 	if (dump_path != NULL)
 		return dump_ppm(dump_path, dump_w, dump_h);
+
+	if (use_delegate) {
+		if (use_tty || use_root || use_wayland || wid != 0) {
+			fprintf(stderr, PROGRAM_NAME ": --delegate cannot be "
+				"combined with other backend options\n");
+			return EXIT_FAILURE;
+		}
+		return native_lock_delegate() ? EXIT_SUCCESS : EXIT_FAILURE;
+	}
 
 #ifdef HAVE_WAYLAND
 	if (use_wayland)

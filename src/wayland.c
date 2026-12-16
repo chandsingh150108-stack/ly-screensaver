@@ -587,6 +587,27 @@ static void destroy_output_surfaces(struct wl_app *app)
 
 /* --- main Wayland entry point --- */
 
+static void report_missing_lock_protocol(void)
+{
+	const char *desktop = getenv("XDG_CURRENT_DESKTOP");
+	const char *session = getenv("XDG_SESSION_DESKTOP");
+
+	fprintf(stderr, PROGRAM_NAME ": compositor does not support "
+		"ext-session-lock-v1; cannot lock securely on Wayland\n");
+	if (desktop != NULL || session != NULL) {
+		fprintf(stderr, PROGRAM_NAME ": detected");
+		if (desktop != NULL)
+			fprintf(stderr, " desktop=%s", desktop);
+		if (session != NULL)
+			fprintf(stderr, " session=%s", session);
+		fputc('\n', stderr);
+	}
+	fprintf(stderr, PROGRAM_NAME ": GNOME/Mutter has no "
+		"ext-session-lock-v1; use the desktop native lock "
+		"(`--delegate`) or an X11 session\n");
+}
+
+
 int run_wayland(void)
 {
 	struct wl_app app;
@@ -642,8 +663,7 @@ int run_wayland(void)
 		goto fail;
 	}
 	if (app.lock_manager == NULL) {
-		fprintf(stderr, PROGRAM_NAME ": compositor does not support "
-			"ext-session-lock-v1; cannot lock securely\n");
+		report_missing_lock_protocol();
 		goto fail;
 	}
 

@@ -7,6 +7,7 @@
 #include "shared.h"
 #include "builtin_font.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -306,6 +307,13 @@ struct cmd_result {
 	int status;
 };
 
+struct cmd_entry {
+	const char *name;
+	char *const *argv;
+};
+
+#define CMD_CHAIN_MAX 8
+
 static long long monotonic_ms(void)
 {
 	struct timespec ts;
@@ -413,6 +421,21 @@ static struct cmd_result run_silent(char *const argv[], int timeout_ms)
 	}
 }
 
+static bool run_cmd_chain(const struct cmd_entry *entries, size_t count)
+{
+	struct cmd_result results[CMD_CHAIN_MAX];
+	size_t n = count < CMD_CHAIN_MAX ? count : CMD_CHAIN_MAX;
+
+	for (size_t i = 0; i < n; i++) {
+		results[i] = run_silent(entries[i].argv, CMD_TIMEOUT_MS);
+		if (results[i].ok)
+			return true;
+	}
+	for (size_t i = 0; i < n; i++)
+		log_cmd_failure(entries[i].name, &results[i]);
+	return false;
+}
+
 static long read_long_file(const char *path)
 {
 	FILE *fp = fopen(path, "r");
@@ -508,6 +531,61 @@ static bool run_power_action(bool reboot)
 			return true;
 	}
 	log_cmd_failure(reboot ? "reboot" : "poweroff", &res);
+	return false;
+}
+
+static bool ci_contains(const char *haystack, const char *needle)
+{
+	size_t nlen;
+
+	if (haystack == NULL || needle == NULL)
+		return false;
+	nlen = strlen(needle);
+	if (nlen == 0)
+		return true;
+	for (const char *p = haystack; *p != '\0'; p++) {
+		size_t i = 0;
+
+		while (i < nlen && p[i] != '\0' &&
+		       tolower((unsigned char)p[i]) ==
+		       tolower((unsigned char)needle[i]))
+			i++;
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+bool native_lock_delegate(void)
+{
+	char *const gnome_argv[] = {
+		"gdbus", "call", "--session",
+		"--dest", "org.gnome.ScreenSaver",
+		"--object-path", "/org/gnome/ScreenSaver",
+		"--method", "org.gnome.ScreenSaver.Lock",
+		NULL
+	};
+	char *const loginctl_argv[] = { "loginctl", "lock-session", NULL };
+	struct cmd_entry gnome = { "gdbus org.gnome.ScreenSaver.Lock",
+				   gnome_argv };
+	struct cmd_entry loginctl = { "loginctl lock-session", loginctl_argv };
+	struct cmd_entry entries[2];
+	const char *desktop = getenv("XDG_CURRENT_DESKTOP");
+	const char *session = getenv("XDG_SESSION_DESKTOP");
+	bool is_gnome = ci_contains(desktop, "gnome") ||
+			ci_contains(session, "gnome");
+
+	if (is_gnome) {
+		entries[0] = gnome;
+		entries[1] = loginctl;
+	} else {
+		entries[0] = loginctl;
+		entries[1] = gnome;
+	}
+	if (run_cmd_chain(entries, 2))
+		return true;
+	fprintf(stderr, PROGRAM_NAME ": cannot invoke the desktop native "
+		"lock; use its lock shortcut or `loginctl lock-session`\n");
 	return false;
 }
 
