@@ -48,6 +48,8 @@
 
 const char *g_consolefont = NULL;
 const char *g_session = "xfce";
+char *g_poweroff_cmd = NULL;
+char *g_reboot_cmd = NULL;
 
 /* --- termbox2 (TTY) backend --- */
 
@@ -300,6 +302,8 @@ static void usage(const char *argv0)
 	       "(default: console font, else built-in 8x16)\n"
 	       "  --session NAME    session label shown in the box "
 	       "(default: xfce)\n"
+	       "  --poweroff-cmd P  executable used by F1 instead of built-ins\n"
+	       "  --reboot-cmd P    executable used by F2 instead of built-ins\n"
 	       "  --dump-ppm F [WxH] render the lock screen to a PPM file\n"
 	       "                    and exit (self-test, no display needed)\n",
 	       argv0);
@@ -356,6 +360,26 @@ int main(int argc, char *argv[])
 			g_consolefont = argv[++i];
 		} else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
 			g_session = argv[++i];
+		} else if (strcmp(argv[i], "--poweroff-cmd") == 0 ||
+			   strcmp(argv[i], "--reboot-cmd") == 0) {
+			bool poweroff = strcmp(argv[i], "--poweroff-cmd") == 0;
+
+			if (i + 1 >= argc) {
+				fprintf(stderr,
+					PROGRAM_NAME ": %s requires PATH\n",
+					argv[i]);
+				return EXIT_FAILURE;
+			}
+			if (argv[i + 1][0] == '\0') {
+				fprintf(stderr,
+					PROGRAM_NAME ": %s PATH is empty\n",
+					argv[i]);
+				return EXIT_FAILURE;
+			}
+			if (poweroff)
+				g_poweroff_cmd = argv[++i];
+			else
+				g_reboot_cmd = argv[++i];
 		} else if (strcmp(argv[i], "--dump-ppm") == 0 && i + 1 < argc) {
 			dump_path = argv[++i];
 			if (i + 1 < argc && strchr(argv[i + 1], 'x') != NULL) {

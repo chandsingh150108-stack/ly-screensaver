@@ -70,9 +70,11 @@ typedef struct {
 	bool auth_pending;
 } saver_state_t;
 
-/* Set by argv parsing in main.c; read by backends. */
+/* Set by argv parsing in main.c; read by backends/core. */
 extern const char *g_consolefont;
 extern const char *g_session;
+extern char *g_poweroff_cmd;
+extern char *g_reboot_cmd;
 
 /* Blitted console glyphs are always 8x16 cells, exactly like ly. */
 typedef struct {

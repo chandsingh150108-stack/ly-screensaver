@@ -517,20 +517,47 @@ static bool change_brightness(bool up)
 
 static bool run_power_action(bool reboot)
 {
-	char *const sc[] = { "systemctl", "--no-ask-password",
-			     reboot ? "reboot" : "poweroff", NULL };
-	char *const lc[] = { "loginctl",
-			     reboot ? "reboot" : "poweroff", NULL };
-	char *const sd[] = { "shutdown", reboot ? "-r" : "-h", "now", NULL };
-	char *const *const cmds[] = { sc, lc, sd };
-	struct cmd_result res = { .ok = false };
+	const char *action = reboot ? "reboot" : "poweroff";
+	char *const custom_argv[] = {
+		reboot ? g_reboot_cmd : g_poweroff_cmd, NULL
+	};
 
-	for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
-		res = run_silent(cmds[i], CMD_TIMEOUT_MS);
-		if (res.ok)
+	if (custom_argv[0] != NULL) {
+		struct cmd_entry custom[] = {
+			{ custom_argv[0], custom_argv }
+		};
+
+		if (run_cmd_chain(custom, 1))
+			return true;
+		fprintf(stderr, PROGRAM_NAME ": --%s-cmd failed; configure a "
+			"working helper or clear it to use the built-in chain\n",
+			action);
+		return false;
+	}
+	{
+		char *const sc[] = { "systemctl", "--no-ask-password",
+				     reboot ? "reboot" : "poweroff", NULL };
+		char *const lc[] = { "loginctl",
+				     reboot ? "reboot" : "poweroff", NULL };
+		char *const sd[] = { "shutdown", reboot ? "-r" : "-h",
+				     "now", NULL };
+		char *const init[] = { reboot ? "reboot" : "poweroff",
+				       NULL };
+		struct cmd_entry entries[] = {
+			{ "systemctl", sc },
+			{ "loginctl", lc },
+			{ "shutdown", sd },
+			{ action, init },
+		};
+
+		if (run_cmd_chain(entries,
+				  sizeof(entries) / sizeof(entries[0])))
 			return true;
 	}
-	log_cmd_failure(reboot ? "reboot" : "poweroff", &res);
+	fprintf(stderr, PROGRAM_NAME ": no unprivileged %s method worked; "
+		"install/use elogind or loginctl, configure polkit/sudoers "
+		"for the exact command, or pass --%s-cmd PATH\n",
+		action, action);
 	return false;
 }
 
