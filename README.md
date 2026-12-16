@@ -36,15 +36,19 @@ file: bit-identical.
   - `--wayland`: native Wayland lock via `ext-session-lock-v1`
     (Sway, Hyprland, Wayfire, niri, ...), software-rendered shm.
 - Real locking via PAM (own `ly-screensaver` service, installed to
-  `/etc/pam.d/`, fallback `login`). Success exits 0; nothing else
-  dismisses the locker.
+  `/etc/pam.d/`, fallback `login` only when that service file is not
+  installed). Authentication runs asynchronously in a short-lived helper
+  process (30 s timeout), so the lock screen stays responsive. Success
+  exits 0; nothing else dismisses the locker.
 - Functional function keys just like ly: `F1` shuts down, `F2` reboots
   (`systemctl --no-ask-password`, falling back to `loginctl` and
   `shutdown`), `F5`/`F6` decrease/increase brightness in 10% steps
   (`brightnessctl`, with a `/sys/class/backlight` fallback), and `F7`
-  toggles password visibility. Failures show `failed to ...` on the
-  info line; `Esc` clears the message. Passwords are `mlock()`ed and
-  wiped, `SIGTERM`/`SIGINT` handled.
+  toggles password visibility. Helper commands are bounded by a 5 s
+  timeout; failures show `failed to ...` on the info line and log the
+  detailed reason to stderr. `Esc` clears the message. Passwords are
+  `mlock()`ed and wiped; `SIGTERM`/`SIGINT` are handled promptly in all
+  backends.
 - One deliberate difference: the bottom-left line reads
   `ly-screensaver <version>` instead of `Ly version <version>`.
   Everything else (positions, labels, hints, colors, glyphs) matches.
@@ -56,8 +60,9 @@ file: bit-identical.
 - For Wayland: `wayland-client`, `wayland-protocols`, `xkbcommon`,
   `wayland-scanner` (auto-detected; `make WAYLAND=0` to skip)
 - `termbox2.h` is vendored under `vendor/` (MIT, see header)
-- A Linux console font, e.g.
-  `/usr/share/kbd/consolefonts/default8x16.psfu.gz` (package `kbd`)
+- An 8x16 Linux console font, e.g.
+  `/usr/share/kbd/consolefonts/default8x16.psfu.gz` (package `kbd`);
+  fonts with a different cell height are rejected
 - Optional: `brightnessctl` for the `F5`/`F6` brightness keys (a
   sysfs backlight fallback is used when it is absent)
 
@@ -149,7 +154,9 @@ Wayland notes and limits:
 Options: `--session NAME` changes the session label (default `xfce`),
 `--consolefont PATH` overrides the console-font lookup, which covers
 `/usr/share/kbd/consolefonts` (Arch/Fedora/Gentoo) and
-`/usr/share/consolefonts` (Debian/Ubuntu).
+`/usr/share/consolefonts` (Debian/Ubuntu). The console font must be an
+8x16 PSF/PSFU (plain or gzipped); other glyph heights are rejected with
+an error instead of rendering out of bounds.
 
 ## Configuration mapping
 
@@ -174,7 +181,12 @@ Options: `--session NAME` changes the session label (default `xfce`),
   on auth, exit, and signal.
 - `sudo make install` drops in `/etc/pam.d/ly-screensaver` (auth +
   account against the `login` stack). Without it, the `login` service
-  is used directly.
+  is used directly; a wrong password is never retried against both
+  stacks.
+- PAM runs in a short-lived helper process with a 30 s alarm; external
+  power/brightness helpers are killed after 5 s if they hang. Their
+  stdout/stderr is discarded and the final failure reason is logged to
+  the locker's stderr.
 
 ## License
 

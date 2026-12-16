@@ -60,17 +60,29 @@ struct wl_output_state {
 	void *data;
 	size_t size;
 	int fd;
-	int width;
+	int width;       /* current shm buffer size */
 	int height;
+	int mode_width;  /* latest wl_output mode */
+	int mode_height;
 	bool has_mode;
 	bool surface_made;
+	bool configured; /* ack_configure sent for this surface */
 };
+
+static void fail_app(struct wl_app *app)
+{
+	if (!app->done) {
+		app->exit_status = EXIT_FAILURE;
+		app->done = true;
+	}
+}
 
 /* --- rendering --- */
 
 static void render_output(struct wl_app *app, struct wl_output_state *out)
 {
-	if (out->data == NULL)
+	if (out->surface == NULL || out->buffer == NULL ||
+	    out->data == NULL || !out->configured)
 		return;
 	sw_render(&app->state, &app->font, (uint32_t *)out->data, out->width,
 		  out->height);
@@ -122,6 +134,11 @@ static int make_shm_buffer(struct wl_app *app, struct wl_output_state *out,
 		return -1;
 	}
 	pool = wl_shm_create_pool(app->shm, fd, (int32_t)size);
+	if (pool == NULL) {
+		munmap(data, size);
+		close(fd);
+		return -1;
+	}
 	out->buffer = wl_shm_pool_create_buffer(pool, 0, width, height,
 						stride,
 						WL_SHM_FORMAT_XRGB8888);
@@ -158,6 +175,8 @@ static void destroy_shm_buffer(struct wl_output_state *out)
 		close(out->fd);
 		out->fd = -1;
 	}
+	out->width = 0;
+	out->height = 0;
 }
 
 /* --- lock surfaces --- */
@@ -172,18 +191,26 @@ static void lock_surface_configure(void *data,
 
 	(void)surface;
 	if (w <= 0)
-		w = out->width;
+		w = out->mode_width;
 	if (h <= 0)
-		h = out->height;
+		h = out->mode_height;
+	if (w <= 0 || h <= 0) {
+		fprintf(stderr, PROGRAM_NAME ": invalid lock surface "
+			"configure size %dx%d\n", w, h);
+		fail_app(out->app);
+		return;
+	}
 	if (w != out->width || h != out->height || out->buffer == NULL) {
 		destroy_shm_buffer(out);
 		if (make_shm_buffer(out->app, out, w, h) != 0) {
 			fprintf(stderr, PROGRAM_NAME ": cannot allocate "
 				"frame buffer %dx%d\n", w, h);
+			fail_app(out->app);
 			return;
 		}
 	}
 	ext_session_lock_surface_v1_ack_configure(out->lock_surface, serial);
+	out->configured = true;
 	render_output(out->app, out);
 }
 
@@ -252,13 +279,16 @@ static void make_surface_for_output(struct wl_app *app,
 	if (out->surface_made || app->lock == NULL || !out->has_mode)
 		return;
 	out->surface = wl_compositor_create_surface(app->compositor);
-	if (out->surface == NULL)
+	if (out->surface == NULL) {
+		fail_app(app);
 		return;
+	}
 	out->lock_surface = ext_session_lock_v1_get_lock_surface(
 		app->lock, out->surface, out->output);
 	if (out->lock_surface == NULL) {
 		wl_surface_destroy(out->surface);
 		out->surface = NULL;
+		fail_app(app);
 		return;
 	}
 	ext_session_lock_surface_v1_add_listener(out->lock_surface,
@@ -279,16 +309,12 @@ static void output_mode(void *data, struct wl_output *output, uint32_t flags,
 	(void)refresh;
 	if (!(flags & WL_OUTPUT_MODE_CURRENT))
 		return;
-	out->width = width;
-	out->height = height;
+	out->mode_width = width;
+	out->mode_height = height;
 	out->has_mode = width > 0 && height > 0;
-	if (out->app->locked && out->surface_made && out->lock_surface != NULL &&
-	    (out->buffer == NULL || out->width != width ||
-	     out->height != height)) {
-		destroy_shm_buffer(out);
-		if (make_shm_buffer(out->app, out, width, height) == 0)
-			render_output(out->app, out);
-	}
+	/* Do not render/commit here: the lock surface configure event owns
+	 * buffer sizing, ack_configure and rendering. Committing before the
+	 * first ack is a protocol error. */
 }
 
 static void output_done(void *data, struct wl_output *output)
@@ -361,8 +387,13 @@ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard,
 						 XKB_KEYMAP_COMPILE_NO_FLAGS);
 	munmap(map, size);
 	close(fd);
-	if (app->xkb_map != NULL)
-		app->xkb_state = xkb_state_new(app->xkb_map);
+	if (app->xkb_map == NULL) {
+		fprintf(stderr, PROGRAM_NAME ": cannot compile xkb keymap\n");
+		return;
+	}
+	app->xkb_state = xkb_state_new(app->xkb_map);
+	if (app->xkb_state == NULL)
+		fprintf(stderr, PROGRAM_NAME ": cannot create xkb state\n");
 }
 
 static void keyboard_enter(void *data, struct wl_keyboard *keyboard,
@@ -409,11 +440,7 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
 	if (n == 1 && utf8[0] >= 32 && utf8[0] < 127)
 		ch = (uint32_t)utf8[0];
 	/* xkb keysyms share numbering with LK_* values. */
-	if (locker_keypress(&app->state, (uint32_t)sym, ch)) {
-		app->unlocked = true;
-		app->done = true;
-		return;
-	}
+	locker_keypress(&app->state, (uint32_t)sym, ch);
 	render_all(app);
 }
 
@@ -539,7 +566,7 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = registry_global_remove,
 };
 
-/* --- signals via self-pipe (async-signal-safe) --- */
+/* --- signals via non-blocking self-pipe (async-signal-safe) --- */
 
 static int wl_sig_write = -1;
 
@@ -547,8 +574,53 @@ static void on_wl_signal(int sig)
 {
 	char c = (char)sig;
 
-	if (wl_sig_write >= 0)
-		(void)write(wl_sig_write, &c, 1);
+	if (wl_sig_write >= 0) {
+		ssize_t n = write(wl_sig_write, &c, 1);
+
+		(void)n;
+	}
+}
+
+static bool wl_set_nonblock(int fd)
+{
+	int flags = fcntl(fd, F_GETFL);
+
+	if (flags < 0)
+		return false;
+	return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static void drain_sig_pipe(int fd)
+{
+	char buf[32];
+
+	for (;;) {
+		ssize_t n = read(fd, buf, sizeof(buf));
+
+		if (n > 0)
+			continue;
+		if (n < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+}
+
+static void destroy_output_surfaces(struct wl_app *app)
+{
+	struct wl_output_state *out;
+
+	wl_list_for_each(out, &app->outputs, link) {
+		if (out->lock_surface != NULL) {
+			ext_session_lock_surface_v1_destroy(out->lock_surface);
+			out->lock_surface = NULL;
+		}
+		if (out->surface != NULL) {
+			wl_surface_destroy(out->surface);
+			out->surface = NULL;
+		}
+		out->surface_made = false;
+		out->configured = false;
+	}
 }
 
 /* --- main Wayland entry point --- */
@@ -557,12 +629,12 @@ int run_wayland(void)
 {
 	struct wl_app app;
 	struct sigaction sa;
-	struct pollfd pfds[2];
+	struct pollfd pfds[3];
 	char font_path[512];
 
 	memset(&app, 0, sizeof(app));
 	wl_list_init(&app.outputs);
-	app.exit_status = EXIT_SUCCESS;
+	app.exit_status = EXIT_FAILURE;
 	app.sig_pipe[0] = -1;
 	app.sig_pipe[1] = -1;
 
@@ -627,17 +699,42 @@ int run_wayland(void)
 	}
 
 	if (pipe(app.sig_pipe) != 0) {
-		fprintf(stderr, PROGRAM_NAME ": cannot create signal pipe\n");
+		fprintf(stderr, PROGRAM_NAME ": cannot create signal pipe: %s\n",
+			strerror(errno));
+		goto fail;
+	}
+	if (!wl_set_nonblock(app.sig_pipe[0]) ||
+	    !wl_set_nonblock(app.sig_pipe[1])) {
+		fprintf(stderr, PROGRAM_NAME ": cannot configure signal pipe: %s\n",
+			strerror(errno));
+		close(app.sig_pipe[0]);
+		close(app.sig_pipe[1]);
+		app.sig_pipe[0] = -1;
+		app.sig_pipe[1] = -1;
 		goto fail;
 	}
 	wl_sig_write = app.sig_pipe[1];
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = on_wl_signal;
 	sigemptyset(&sa.sa_mask);
-	sigaction(SIGTERM, &sa, NULL);
-	sigaction(SIGINT, &sa, NULL);
+	sa.sa_flags = 0;
+	if (sigaction(SIGTERM, &sa, NULL) != 0 ||
+	    sigaction(SIGINT, &sa, NULL) != 0) {
+		fprintf(stderr, PROGRAM_NAME ": cannot install signal handlers: %s\n",
+			strerror(errno));
+		wl_sig_write = -1;
+		close(app.sig_pipe[0]);
+		close(app.sig_pipe[1]);
+		app.sig_pipe[0] = -1;
+		app.sig_pipe[1] = -1;
+		goto fail;
+	}
 
 	app.lock = ext_session_lock_manager_v1_lock(app.lock_manager);
+	if (app.lock == NULL) {
+		fprintf(stderr, PROGRAM_NAME ": cannot create session lock\n");
+		goto fail_loop;
+	}
 	ext_session_lock_v1_add_listener(app.lock, &lock_listener, &app);
 	app.locked = true;
 	/* Second roundtrip: outputs report modes, lock object binds. */
@@ -650,6 +747,10 @@ int run_wayland(void)
 	pfds[1].events = POLLIN;
 
 	while (!app.done) {
+		int afd = locker_auth_fd(&app.state);
+		nfds_t nfds = 2;
+		int pr;
+
 		while (wl_display_prepare_read(app.display) != 0) {
 			if (wl_display_dispatch_pending(app.display) < 0) {
 				app.done = true;
@@ -659,27 +760,64 @@ int run_wayland(void)
 		if (app.done)
 			break;
 		if (wl_display_flush(app.display) < 0) {
-			app.done = true;
-			break;
+			if (errno == EINTR) {
+				wl_display_cancel_read(app.display);
+				continue;
+			}
+			if (errno != EAGAIN) {
+				fprintf(stderr, PROGRAM_NAME ": Wayland flush failed: %s\n",
+					strerror(errno));
+				app.done = true;
+				wl_display_cancel_read(app.display);
+				break;
+			}
 		}
-		if (poll(pfds, 2, -1) < 0) {
+		pfds[0].revents = 0;
+		pfds[1].revents = 0;
+		if (afd >= 0) {
+			pfds[2].fd = afd;
+			pfds[2].events = POLLIN;
+			pfds[2].revents = 0;
+			nfds = 3;
+		}
+		pr = poll(pfds, nfds, -1);
+		if (pr < 0) {
+			wl_display_cancel_read(app.display);
 			if (errno == EINTR)
 				continue;
+			fprintf(stderr, PROGRAM_NAME ": Wayland poll failed: %s\n",
+				strerror(errno));
 			app.done = true;
 			break;
 		}
-		if ((pfds[1].revents & POLLIN) != 0) {
-			char drain[16];
-
-			while (read(app.sig_pipe[0], drain, sizeof(drain)) >
-			       0)
-				;
+		if (pfds[1].revents & (POLLERR | POLLNVAL)) {
+			wl_display_cancel_read(app.display);
+			app.done = true;
+			break;
+		}
+		if (pfds[1].revents & (POLLIN | POLLHUP)) {
+			drain_sig_pipe(app.sig_pipe[0]);
+			wl_display_cancel_read(app.display);
 			app.exit_status = EXIT_FAILURE;
 			app.done = true;
-			wl_display_cancel_read(app.display);
 			break;
 		}
-		if ((pfds[0].revents & POLLIN) != 0) {
+		if (afd >= 0 &&
+		    (pfds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+			if (locker_auth_poll(&app.state)) {
+				wl_display_cancel_read(app.display);
+				app.unlocked = true;
+				app.exit_status = EXIT_SUCCESS;
+				app.done = true;
+				break;
+			}
+			render_all(&app);
+		}
+		bool display_ready = (pfds[0].revents & POLLIN) != 0;
+		bool display_error = (pfds[0].revents &
+				      (POLLERR | POLLHUP | POLLNVAL)) != 0;
+
+		if (display_ready) {
 			if (wl_display_read_events(app.display) < 0) {
 				app.done = true;
 				break;
@@ -687,15 +825,14 @@ int run_wayland(void)
 		} else {
 			wl_display_cancel_read(app.display);
 		}
-		if (wl_display_dispatch_pending(app.display) < 0)
+		if (display_error) {
 			app.done = true;
-	}
-
-	if (app.unlocked) {
-		ext_session_lock_v1_unlock_and_destroy(app.lock);
-		app.lock = NULL;
-		wl_display_roundtrip(app.display);
-		app.exit_status = EXIT_SUCCESS;
+			break;
+		}
+		if (wl_display_dispatch_pending(app.display) < 0) {
+			app.done = true;
+			break;
+		}
 	}
 
 fail_loop:
@@ -704,15 +841,20 @@ fail_loop:
 		close(app.sig_pipe[0]);
 	if (app.sig_pipe[1] >= 0)
 		close(app.sig_pipe[1]);
+	if (app.lock != NULL) {
+		if (app.lock_active)
+			ext_session_lock_v1_unlock_and_destroy(app.lock);
+		else
+			ext_session_lock_v1_destroy(app.lock);
+		app.lock = NULL;
+	}
+	destroy_output_surfaces(&app);
+	if (app.lock_active)
+		(void)wl_display_roundtrip(app.display);
 	{
 		struct wl_output_state *out, *tmp;
 
 		wl_list_for_each_safe(out, tmp, &app.outputs, link) {
-			if (out->lock_surface != NULL)
-				ext_session_lock_surface_v1_destroy(
-					out->lock_surface);
-			if (out->surface != NULL)
-				wl_surface_destroy(out->surface);
 			if (out->buffer != NULL)
 				wl_buffer_destroy(out->buffer);
 			if (out->data != NULL)
@@ -724,13 +866,6 @@ fail_loop:
 			wl_list_remove(&out->link);
 			free(out);
 		}
-	}
-	if (app.lock != NULL) {
-		if (app.lock_active && !app.unlocked)
-			ext_session_lock_v1_unlock_and_destroy(app.lock);
-		else
-			ext_session_lock_v1_destroy(app.lock);
-		app.lock = NULL;
 	}
 	if (app.keyboard != NULL)
 		wl_keyboard_destroy(app.keyboard);

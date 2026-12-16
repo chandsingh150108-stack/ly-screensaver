@@ -11,11 +11,13 @@
 #include <fcntl.h>
 #include <pwd.h>
 #include <security/pam_appl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -23,6 +25,11 @@
 const uint32_t box_cps[6] = {
 	0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518
 };
+
+#define AUTH_TIMEOUT_SEC 30
+#define CMD_TIMEOUT_MS 5000
+
+static void auth_cancel(saver_state_t *st);
 
 /* Securely erase a password buffer. */
 static void password_wipe(saver_state_t *st)
@@ -54,6 +61,8 @@ void state_init(saver_state_t *st)
 	struct passwd *pw;
 
 	memset(st, 0, sizeof(*st));
+	st->auth_pid = -1;
+	st->auth_fd = -1;
 	pw = getpwuid(getuid());
 	if (pw != NULL && pw->pw_name != NULL)
 		snprintf(st->login, sizeof(st->login), "%s", pw->pw_name);
@@ -70,6 +79,7 @@ void state_init(saver_state_t *st)
 
 void state_release(saver_state_t *st)
 {
+	auth_cancel(st);
 	password_wipe(st);
 	(void)munlock(st->password, sizeof(st->password));
 }
@@ -129,22 +139,238 @@ static int pam_try_service(const char *service, saver_state_t *st)
 	return rc;
 }
 
+/* Does a PAM service file exist in the standard Linux-PAM config dirs? */
+static bool pam_service_exists(const char *service)
+{
+	static const char *const dirs[] = {
+		"/etc/pam.d",
+		"/usr/lib/pam.d",
+		NULL,
+	};
+	char path[512];
+
+	for (size_t i = 0; dirs[i] != NULL; i++) {
+		int n = snprintf(path, sizeof(path), "%s/%s", dirs[i], service);
+
+		if (n > 0 && (size_t)n < sizeof(path) && access(path, R_OK) == 0)
+			return true;
+	}
+	return false;
+}
+
 bool authenticate(saver_state_t *st)
 {
-	if (pam_try_service("ly-screensaver", st) == PAM_SUCCESS)
-		return true;
+	/*
+	 * Only fall back to the login stack when our own service is not
+	 * installed. Falling back after PAM_AUTH_ERR would attempt a wrong
+	 * password twice (doubling delay and failed-login accounting).
+	 */
+	if (pam_service_exists("ly-screensaver"))
+		return pam_try_service("ly-screensaver", st) == PAM_SUCCESS;
 	return pam_try_service("login", st) == PAM_SUCCESS;
 }
 
-/* Run argv[0] (looked up in PATH), discarding its output. Returns true
- * only when it exits 0. */
-static bool run_silent(char *const argv[])
+static bool set_cloexec(int fd)
 {
-	pid_t pid = fork();
+	int flags = fcntl(fd, F_GETFD);
+
+	if (flags < 0)
+		return false;
+	return fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
+}
+
+static bool set_nonblock(int fd)
+{
+	int flags = fcntl(fd, F_GETFL);
+
+	if (flags < 0)
+		return false;
+	return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static void auth_cancel(saver_state_t *st)
+{
 	int status;
 
-	if (pid < 0)
+	if (st->auth_fd >= 0) {
+		close(st->auth_fd);
+		st->auth_fd = -1;
+	}
+	if (st->auth_pid > 0) {
+		(void)kill(st->auth_pid, SIGKILL);
+		while (waitpid(st->auth_pid, &status, 0) < 0 &&
+		       errno == EINTR)
+			;
+		st->auth_pid = -1;
+	}
+	st->auth_pending = false;
+}
+
+static bool auth_start(saver_state_t *st)
+{
+	int fds[2];
+	pid_t pid;
+
+	if (pipe(fds) != 0) {
+		fprintf(stderr, PROGRAM_NAME ": cannot create auth pipe: %s\n",
+			strerror(errno));
+		st->error = "authentication error";
 		return false;
+	}
+	if (!set_cloexec(fds[0]) || !set_cloexec(fds[1]) ||
+	    !set_nonblock(fds[0])) {
+		fprintf(stderr, PROGRAM_NAME ": cannot configure auth pipe: %s\n",
+			strerror(errno));
+		close(fds[0]);
+		close(fds[1]);
+		st->error = "authentication error";
+		return false;
+	}
+	pid = fork();
+	if (pid < 0) {
+		fprintf(stderr, PROGRAM_NAME ": cannot fork authenticator: %s\n",
+			strerror(errno));
+		close(fds[0]);
+		close(fds[1]);
+		st->error = "authentication error";
+		return false;
+	}
+	if (pid == 0) {
+		char result = '0';
+		bool ok;
+		ssize_t n;
+
+		close(fds[0]);
+		signal(SIGINT, SIG_DFL);
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGPIPE, SIG_DFL);
+		signal(SIGWINCH, SIG_DFL);
+		alarm(AUTH_TIMEOUT_SEC);
+		ok = authenticate(st);
+		password_wipe(st);
+		if (ok)
+			result = '1';
+		do {
+			n = write(fds[1], &result, 1);
+		} while (n < 0 && errno == EINTR);
+		close(fds[1]);
+		_exit(0);
+	}
+	close(fds[1]);
+	st->auth_pid = pid;
+	st->auth_fd = fds[0];
+	st->auth_pending = true;
+	return true;
+}
+
+int locker_auth_fd(const saver_state_t *st)
+{
+	return st->auth_pending ? st->auth_fd : -1;
+}
+
+bool locker_auth_poll(saver_state_t *st)
+{
+	char result = '0';
+	ssize_t n;
+	bool success;
+	int status;
+
+	if (!st->auth_pending || st->auth_fd < 0)
+		return false;
+	do {
+		n = read(st->auth_fd, &result, 1);
+	} while (n < 0 && errno == EINTR);
+	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+		return false;
+	success = n == 1 && result == '1';
+	close(st->auth_fd);
+	st->auth_fd = -1;
+	if (st->auth_pid > 0) {
+		while (waitpid(st->auth_pid, &status, 0) < 0 &&
+		       errno == EINTR)
+			;
+		st->auth_pid = -1;
+	}
+	st->auth_pending = false;
+	if (success)
+		return true;
+	st->error = "authentication error";
+	return false;
+}
+
+struct cmd_result {
+	bool ok;
+	bool timed_out;
+	int err;
+	int status;
+};
+
+static long long monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return -1;
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void sleep_ms(long ms)
+{
+	struct timespec ts;
+
+	ts.tv_sec = ms / 1000;
+	ts.tv_nsec = (ms % 1000) * 1000000L;
+	while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+		;
+}
+
+static void terminate_child(pid_t pid)
+{
+	int status;
+
+	(void)kill(pid, SIGTERM);
+	for (int i = 0; i < 20; i++) {
+		pid_t r = waitpid(pid, &status, WNOHANG);
+
+		if (r == pid || (r < 0 && errno != EINTR))
+			return;
+		sleep_ms(10);
+	}
+	(void)kill(pid, SIGKILL);
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+		;
+}
+
+static void log_cmd_failure(const char *name, const struct cmd_result *res)
+{
+	if (res->timed_out)
+		fprintf(stderr, PROGRAM_NAME ": %s timed out\n", name);
+	else if (res->err != 0)
+		fprintf(stderr, PROGRAM_NAME ": %s: %s\n", name,
+			strerror(res->err));
+	else if (WIFEXITED(res->status))
+		fprintf(stderr, PROGRAM_NAME ": %s exited with status %d\n",
+			name, WEXITSTATUS(res->status));
+	else if (WIFSIGNALED(res->status))
+		fprintf(stderr, PROGRAM_NAME ": %s killed by signal %d\n",
+			name, WTERMSIG(res->status));
+	else
+		fprintf(stderr, PROGRAM_NAME ": %s failed\n", name);
+}
+
+/* Run argv[0] (looked up in PATH), discarding its output, with a timeout
+ * so a stuck helper can never freeze the locked UI indefinitely. */
+static struct cmd_result run_silent(char *const argv[], int timeout_ms)
+{
+	struct cmd_result res = { .ok = false, .timed_out = false,
+				  .err = 0, .status = 0 };
+	long long start;
+	pid_t pid = fork();
+
+	if (pid < 0) {
+		res.err = errno;
+		return res;
+	}
 	if (pid == 0) {
 		int devnull = open("/dev/null", O_RDWR);
 
@@ -158,11 +384,32 @@ static bool run_silent(char *const argv[])
 		execvp(argv[0], argv);
 		_exit(127);
 	}
-	while (waitpid(pid, &status, 0) < 0) {
-		if (errno != EINTR)
-			return false;
+	start = monotonic_ms();
+	for (;;) {
+		pid_t r = waitpid(pid, &res.status, WNOHANG);
+
+		if (r == pid) {
+			res.ok = WIFEXITED(res.status) &&
+				 WEXITSTATUS(res.status) == 0;
+			return res;
+		}
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			res.err = errno;
+			return res;
+		}
+		if (timeout_ms >= 0 && start >= 0) {
+			long long now = monotonic_ms();
+
+			if (now >= 0 && now - start >= timeout_ms) {
+				res.timed_out = true;
+				terminate_child(pid);
+				return res;
+			}
+		}
+		sleep_ms(5);
 	}
-	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 static long read_long_file(const char *path)
@@ -233,45 +480,43 @@ static bool change_brightness(bool up)
 		"brightnessctl", "-q", "-n", "s",
 		up ? "+10%" : "10%-", NULL
 	};
+	struct cmd_result res = run_silent(argv, CMD_TIMEOUT_MS);
 
-	if (run_silent(argv))
+	if (res.ok)
 		return true;
-	return sysfs_brightness_step(up);
+	if (sysfs_brightness_step(up))
+		return true;
+	log_cmd_failure("brightnessctl", &res);
+	fprintf(stderr, PROGRAM_NAME ": sysfs backlight fallback failed\n");
+	return false;
 }
 
 static bool run_power_action(bool reboot)
 {
-	if (reboot) {
-		char *const sc[] = { "systemctl", "--no-ask-password",
-				     "reboot", NULL };
-		char *const lc[] = { "loginctl", "reboot", NULL };
-		char *const sd[] = { "shutdown", "-r", "now", NULL };
+	char *const sc[] = { "systemctl", "--no-ask-password",
+			     reboot ? "reboot" : "poweroff", NULL };
+	char *const lc[] = { "loginctl",
+			     reboot ? "reboot" : "poweroff", NULL };
+	char *const sd[] = { "shutdown", reboot ? "-r" : "-h", "now", NULL };
+	char *const *const cmds[] = { sc, lc, sd };
+	struct cmd_result res = { .ok = false };
 
-		if (run_silent(sc))
+	for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+		res = run_silent(cmds[i], CMD_TIMEOUT_MS);
+		if (res.ok)
 			return true;
-		if (run_silent(lc))
-			return true;
-		return run_silent(sd);
-	} else {
-		char *const sc[] = { "systemctl", "--no-ask-password",
-				     "poweroff", NULL };
-		char *const lc[] = { "loginctl", "poweroff", NULL };
-		char *const sd[] = { "shutdown", "-h", "now", NULL };
-
-		if (run_silent(sc))
-			return true;
-		if (run_silent(lc))
-			return true;
-		return run_silent(sd);
 	}
+	log_cmd_failure(reboot ? "reboot" : "poweroff", &res);
+	return false;
 }
 
-bool locker_keypress(saver_state_t *st, uint32_t keysym, uint32_t ch)
+void locker_keypress(saver_state_t *st, uint32_t keysym, uint32_t ch)
 {
+	if (st->auth_pending)
+		return;
 	if (keysym == LK_RETURN || keysym == LK_KP_ENTER) {
-		if (authenticate(st))
-			return true;
-		st->error = "authentication error";
+		st->error = NULL;
+		(void)auth_start(st);
 	} else if (keysym == LK_BACKSPACE) {
 		if (st->password_len > 0) {
 			st->password[--st->password_len] = '\0';
@@ -299,7 +544,6 @@ bool locker_keypress(saver_state_t *st, uint32_t keysym, uint32_t ch)
 			st->error = NULL;
 		}
 	}
-	return false;
 }
 
 /* Copy text padded/truncated to width cells. */
@@ -422,7 +666,7 @@ int psf_load(psf_t *f, const char *path)
 		f->charsize = rd32le(raw + 20);
 		f->gh = rd32le(raw + 24);
 		width = rd32le(raw + 28);
-		if (width != 8 || f->gh == 0 || f->gh > 64 ||
+		if (width != 8 || f->gh != CELL_H ||
 		    f->nglyphs == 0 || f->nglyphs > 512 ||
 		    f->charsize == 0) {
 			free(raw);
@@ -457,7 +701,7 @@ int psf_load(psf_t *f, const char *path)
 		f->nglyphs = (mode & 1) != 0 ? 512 : 256;
 		f->charsize = raw[3];
 		f->gh = f->charsize;
-		if (f->charsize == 0 || f->charsize > 64 ||
+		if (f->charsize != CELL_H ||
 		    4 + (size_t)f->nglyphs * f->charsize > raw_len) {
 			free(raw);
 			return -1;
@@ -526,6 +770,9 @@ static int font_in_dirs(char *buf, size_t len, const char *name)
 		".psfu.gz",
 		".psf.gz",
 		".gz",
+		"",
+		".psf",
+		".psfu",
 		NULL,
 	};
 
@@ -592,8 +839,13 @@ static void sw_cell(uint32_t *px, int width, int height, int x, int y,
 {
 	const uint8_t *g;
 
-	if (glyph >= font->nglyphs || glyph >= 512)
-		glyph = '?'; /* ASCII fallback, always present */
+	if (font->glyphs == NULL || font->nglyphs == 0)
+		return;
+	if (glyph >= font->nglyphs || glyph >= 512) {
+		glyph = (uint32_t)'?';
+		if (glyph >= font->nglyphs)
+			glyph = 0;
+	}
 	g = font->glyphs + (size_t)glyph * font->charsize;
 	for (uint32_t row = 0; row < CELL_H; row++) {
 		uint8_t bits = g[row];

@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define PROGRAM_NAME "ly-screensaver"
 #define PROGRAM_VERSION "0.5.0"
@@ -63,6 +64,10 @@ typedef struct {
 	char hostname[MAX_HOST];
 	const char *session;
 	const char *error;
+	/* Asynchronous PAM authentication state (helper process + pipe). */
+	pid_t auth_pid;
+	int auth_fd;
+	bool auth_pending;
 } saver_state_t;
 
 /* Set by argv parsing in main.c; read by backends. */
@@ -111,12 +116,26 @@ int psf_load(psf_t *f, const char *path);
 int console_font_path(char *buf, size_t len);
 
 /*
- * Feed one backend-neutral keypress into the locker state.
- * keysym is an LK_* value, ch a printable ASCII code (0 if none).
- * Returns true when authentication just succeeded: the caller should
- * unlock and exit. Anything else never exits the locker.
+ * Feed one backend-neutral keypress into the locker state. keysym is an
+ * LK_* value, ch a printable ASCII code (0 if none). Enter starts PAM
+ * authentication asynchronously in a helper process; the UI loop must
+ * poll locker_auth_fd() and call locker_auth_poll() when it is readable.
+ * Keys are ignored while authenticating.
  */
-bool locker_keypress(saver_state_t *st, uint32_t keysym, uint32_t ch);
+void locker_keypress(saver_state_t *st, uint32_t keysym, uint32_t ch);
+
+/*
+ * Read end of the authentication result pipe, or -1 if no authentication
+ * is pending. Poll it for POLLIN.
+ */
+int locker_auth_fd(const saver_state_t *st);
+
+/*
+ * Collect an authentication result when the fd is readable. Returns true
+ * when authentication succeeded (caller should unlock and exit); returns
+ * false while still pending or on failure (failure sets st->error).
+ */
+bool locker_auth_poll(saver_state_t *st);
 
 /*
  * Render the whole screen into a 32-bit XRGB8888 buffer (white =

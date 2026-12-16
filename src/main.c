@@ -43,6 +43,9 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,13 +53,95 @@
 #include <unistd.h>
 
 volatile sig_atomic_t g_terminate = 0;
+static int g_sig_pipe[2] = { -1, -1 };
 const char *g_consolefont = NULL;
 const char *g_session = "xfce";
 
 static void on_signal(int sig)
 {
-	(void)sig;
+	char c = (char)sig;
+
 	g_terminate = 1;
+	if (g_sig_pipe[1] >= 0) {
+		ssize_t n = write(g_sig_pipe[1], &c, 1);
+
+		(void)n;
+	}
+}
+
+static bool set_cloexec(int fd)
+{
+	int flags = fcntl(fd, F_GETFD);
+
+	if (flags < 0)
+		return false;
+	return fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
+}
+
+static bool set_nonblock(int fd)
+{
+	int flags = fcntl(fd, F_GETFL);
+
+	if (flags < 0)
+		return false;
+	return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static int install_signal_actions(void)
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_signal;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;
+	if (sigaction(SIGTERM, &sa, NULL) != 0 ||
+	    sigaction(SIGINT, &sa, NULL) != 0)
+		return -1;
+	return 0;
+}
+
+static int setup_signals(void)
+{
+	if (pipe(g_sig_pipe) != 0)
+		return -1;
+	if (!set_cloexec(g_sig_pipe[0]) || !set_cloexec(g_sig_pipe[1]) ||
+	    !set_nonblock(g_sig_pipe[0]) || !set_nonblock(g_sig_pipe[1]) ||
+	    install_signal_actions() != 0) {
+		close(g_sig_pipe[0]);
+		close(g_sig_pipe[1]);
+		g_sig_pipe[0] = -1;
+		g_sig_pipe[1] = -1;
+		return -1;
+	}
+	return 0;
+}
+
+static void drain_signals(void)
+{
+	char buf[32];
+
+	if (g_sig_pipe[0] < 0)
+		return;
+	for (;;) {
+		ssize_t n = read(g_sig_pipe[0], buf, sizeof(buf));
+
+		if (n > 0)
+			continue;
+		if (n < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+}
+
+static void teardown_signals(void)
+{
+	if (g_sig_pipe[0] >= 0)
+		close(g_sig_pipe[0]);
+	if (g_sig_pipe[1] >= 0)
+		close(g_sig_pipe[1]);
+	g_sig_pipe[0] = -1;
+	g_sig_pipe[1] = -1;
 }
 
 /* --- termbox2 (TTY) backend --- */
@@ -166,6 +251,7 @@ static int run_tty(void)
 {
 	saver_state_t st;
 	struct tb_event ev;
+	bool unlocked = false;
 
 	state_init(&st);
 	if (tb_init() != 0) {
@@ -173,10 +259,25 @@ static int run_tty(void)
 		state_release(&st);
 		return EXIT_FAILURE;
 	}
+	if (install_signal_actions() != 0) {
+		fprintf(stderr, PROGRAM_NAME ": cannot install signal handlers\n");
+		state_release(&st);
+		tb_shutdown();
+		return EXIT_FAILURE;
+	}
 
-	for (;;) {
+	while (!g_terminate) {
+		int timeout = locker_auth_fd(&st) >= 0 ? 50 : 100;
+		int rv;
+
 		tty_draw_box(&st, tb_width(), tb_height());
-		if (tb_poll_event(&ev) != 0)
+		rv = tb_peek_event(&ev, timeout);
+		if (locker_auth_fd(&st) >= 0 &&
+		    locker_auth_poll(&st)) {
+			unlocked = true;
+			break;
+		}
+		if (rv != TB_OK)
 			continue;
 		if (ev.type == TB_EVENT_RESIZE)
 			continue;
@@ -185,8 +286,7 @@ static int run_tty(void)
 		if (ev.key == TB_KEY_CTRL_C) {
 			break; /* testing escape hatch; GUI modes have none */
 		} else if (ev.key == TB_KEY_ENTER) {
-			if (locker_keypress(&st, LK_RETURN, 0))
-				break;
+			locker_keypress(&st, LK_RETURN, 0);
 		} else if (ev.key == TB_KEY_BACKSPACE || ev.key == TB_KEY_BACKSPACE2) {
 			locker_keypress(&st, LK_BACKSPACE, 0);
 		} else if (ev.key == TB_KEY_ESC) {
@@ -207,7 +307,9 @@ static int run_tty(void)
 
 	state_release(&st);
 	tb_shutdown();
-	return EXIT_SUCCESS;
+	if (unlocked)
+		return EXIT_SUCCESS;
+	return g_terminate ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 /* --- X11 backend (-root / -window-id) --- */
@@ -228,8 +330,13 @@ typedef struct {
 /* Blit one glyph (8x16) at pixel position (x, y). color: 0 white, 1 red. */
 static void x11_blit(x11_ctx_t *ctx, uint32_t glyph, int x, int y, int color)
 {
-	if (glyph >= ctx->font.nglyphs || glyph >= 512)
-		glyph = '?'; /* ASCII fallback, always present */
+	if (ctx->font.glyphs == NULL || ctx->font.nglyphs == 0)
+		return;
+	if (glyph >= ctx->font.nglyphs || glyph >= 512) {
+		glyph = (uint32_t)'?';
+		if (glyph >= ctx->font.nglyphs)
+			glyph = 0;
+	}
 
 	if (!ctx->have_cache[glyph][color]) {
 		Pixmap px = XCreatePixmap(ctx->dpy, ctx->win, 8, 16,
@@ -509,40 +616,104 @@ static int run_x11(Window parent)
 
 	XSelectInput(dpy, win, ExposureMask | KeyPressMask | StructureNotifyMask);
 
-	signal(SIGTERM, on_signal);
-	signal(SIGINT, on_signal);
-
 	state_init(&st);
+	if (setup_signals() != 0) {
+		fprintf(stderr, PROGRAM_NAME ": cannot install signal handlers\n");
+		state_release(&st);
+		for (uint32_t g = 0; g < 512; g++) {
+			for (int c = 0; c < 2; c++) {
+				if (ctx.have_cache[g][c])
+					XFreePixmap(dpy, ctx.cache[g][c]);
+			}
+		}
+		psf_free(&ctx.font);
+		XFreeGC(dpy, ctx.gc);
+		if (parent == 0)
+			XDestroyWindow(dpy, win);
+		XCloseDisplay(dpy);
+		return EXIT_FAILURE;
+	}
 	x11_draw(&ctx, width, height, &st);
 
 	while (!g_terminate && locked) {
 		XEvent ev;
+		int xfd = ConnectionNumber(dpy);
+		int afd;
+		struct pollfd pfds[3];
+		nfds_t nfds;
+		int pr;
+		bool redraw = false;
 
-		XNextEvent(dpy, &ev);
-		if (ev.type == Expose || ev.type == ConfigureNotify) {
-			if (ev.type == ConfigureNotify) {
-				width = ((XConfigureEvent *)&ev)->width;
-				height = ((XConfigureEvent *)&ev)->height;
+		while (XPending(dpy) > 0) {
+			XNextEvent(dpy, &ev);
+			if (ev.type == Expose || ev.type == ConfigureNotify) {
+				if (ev.type == ConfigureNotify) {
+					width = ((XConfigureEvent *)&ev)->width;
+					height = ((XConfigureEvent *)&ev)->height;
+				}
+				redraw = true;
+			} else if (ev.type == KeyPress) {
+				KeySym sym = XLookupKeysym(&ev.xkey, 0);
+				char buf[32];
+				int n = XLookupString(&ev.xkey, buf,
+						      sizeof(buf), NULL, NULL);
+				uint32_t ch =
+					n == 1 && buf[0] >= 32 && buf[0] < 127 ?
+					(uint32_t)buf[0] : 0;
+
+				/* X11 keysyms share numbering with LK_* values. */
+				locker_keypress(&st, (uint32_t)sym, ch);
+				redraw = true;
 			}
+		}
+		if (redraw)
 			x11_draw(&ctx, width, height, &st);
-		} else if (ev.type == KeyPress) {
-			KeySym sym = XLookupKeysym(&ev.xkey, 0);
-			char buf[32];
-			int n = XLookupString(&ev.xkey, buf, sizeof(buf), NULL,
-					      NULL);
-			uint32_t ch = n == 1 && buf[0] >= 32 && buf[0] < 127 ?
-				      (uint32_t)buf[0] : 0;
+		if (g_terminate || !locked)
+			break;
 
-			/* X11 keysyms share numbering with LK_* values. */
-			if (locker_keypress(&st, (uint32_t)sym, ch)) {
+		afd = locker_auth_fd(&st);
+		pfds[0].fd = xfd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		pfds[1].fd = g_sig_pipe[0];
+		pfds[1].events = POLLIN;
+		pfds[1].revents = 0;
+		nfds = 2;
+		if (afd >= 0) {
+			pfds[2].fd = afd;
+			pfds[2].events = POLLIN;
+			pfds[2].revents = 0;
+			nfds = 3;
+		}
+		pr = poll(pfds, nfds, -1);
+		if (pr < 0) {
+			if (errno == EINTR)
+				continue;
+			fprintf(stderr, PROGRAM_NAME ": poll failed: %s\n",
+				strerror(errno));
+			break;
+		}
+		if (pfds[1].revents & (POLLIN | POLLHUP)) {
+			drain_signals();
+			break;
+		}
+		if (pfds[1].revents & (POLLERR | POLLNVAL))
+			break;
+		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+			break;
+		if (afd >= 0 &&
+		    (pfds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+			if (locker_auth_poll(&st)) {
 				locked = false;
 				status = EXIT_SUCCESS;
+				break;
 			}
 			x11_draw(&ctx, width, height, &st);
 		}
 	}
 
 	state_release(&st);
+	teardown_signals();
 	for (uint32_t g = 0; g < 512; g++) {
 		for (int c = 0; c < 2; c++) {
 			if (ctx.have_cache[g][c])
@@ -749,7 +920,5 @@ int main(int argc, char *argv[])
 		return EXIT_FAILURE;
 #endif
 	}
-	if (isatty(STDOUT_FILENO))
-		return run_tty();
 	return run_x11(0);
 }
