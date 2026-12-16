@@ -10,20 +10,6 @@ or screensaver daemon required: just X11 or Wayland, PAM and a console font.
 
 ![ly-screensaver lock screen](screenshot.png)
 
-```
-F1 shutdown F2 reboot F6 increase brightness F5 decrease brightness F7 toggle password
-                ┌───────────────────────────────────────────────┐
-                │  chand                                        │
-                │  x11      xfce                                │
-                │  login    chand                               │
-                │  password ****█                               │
-                │                                               │
-                │                                               │
-                │                                               │
-                └───────────────────────────────────────────────┘
-ly-screensaver 0.5.0
-```
-
 Close-up (2x) of the box, blitted from `default8x16`:
 
 ![box close-up](screenshot-box.png)
